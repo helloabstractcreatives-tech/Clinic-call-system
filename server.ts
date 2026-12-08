@@ -1156,7 +1156,7 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // FRONTEND SERVING (VITE DEV MIDDLEWARE OR PRODUCTION DIST)
   // ---------------------------------------------------------------------------
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE);
   const distDir = path.resolve(process.cwd(), 'dist');
 
   if (!isProd) {
