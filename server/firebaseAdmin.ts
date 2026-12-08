@@ -24,11 +24,10 @@ export function getFirebaseProjectId(): string | null {
   const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
   if (serviceAccountJson) {
     try {
-      const serviceAccount = JSON.parse(serviceAccountJson) as ServiceAccount;
-      if (typeof serviceAccount.projectId === 'string' && serviceAccount.projectId.trim()) {
-        return serviceAccount.projectId.trim();
-      }
-    } catch (error) {
+      const serviceAccount = JSON.parse(serviceAccountJson) as Record<string, unknown>;
+      const projectId = serviceAccount.project_id ?? serviceAccount.projectId;
+      if (typeof projectId === 'string' && projectId.trim()) return projectId.trim();
+    } catch {
       console.error('FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON.');
     }
   }
@@ -64,17 +63,32 @@ export function getFirebaseAdminApp(): App {
   let credential;
 
   if (serviceAccountJson) {
-    let serviceAccount: ServiceAccount;
+    let rawServiceAccount: Record<string, unknown>;
     try {
-      serviceAccount = JSON.parse(serviceAccountJson) as ServiceAccount;
+      rawServiceAccount = JSON.parse(serviceAccountJson) as Record<string, unknown>;
     } catch {
       throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON must contain the full service-account JSON object.');
     }
 
-    if (!serviceAccount.projectId || !serviceAccount.clientEmail || !serviceAccount.privateKey) {
+    // Google downloads use snake_case property names. Firebase Admin's
+    // ServiceAccount type uses camelCase, so normalize the standard file here.
+    const projectIdFromKey = rawServiceAccount.project_id ?? rawServiceAccount.projectId;
+    const clientEmail = rawServiceAccount.client_email ?? rawServiceAccount.clientEmail;
+    const privateKey = rawServiceAccount.private_key ?? rawServiceAccount.privateKey;
+
+    if (
+      typeof projectIdFromKey !== 'string' ||
+      typeof clientEmail !== 'string' ||
+      typeof privateKey !== 'string'
+    ) {
       throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is missing project_id, client_email or private_key.');
     }
 
+    const serviceAccount: ServiceAccount = {
+      projectId: projectIdFromKey,
+      clientEmail,
+      privateKey: privateKey.replace(/\\n/g, '\n'),
+    };
     credential = cert(serviceAccount);
   } else {
     // Cloud Run provides Application Default Credentials. On other hosts,
