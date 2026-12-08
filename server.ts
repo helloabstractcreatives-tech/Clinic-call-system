@@ -418,10 +418,11 @@ async function processInboundWhatsAppMessage(params: {
   return { idempotentReplay: false, optedOut: false, autoAckSent, enquiry };
 }
 
-async function startServer() {
+export async function createExpressApp(
+  options: { serveFrontend?: boolean } = {}
+): Promise<express.Express> {
   await store.initialize();
   const app = express();
-  const PORT = Number.parseInt(process.env.PORT ?? '3000', 10);
 
   // Capture raw bytes for Meta X-Hub-Signature-256 verification
   app.use(
@@ -1156,28 +1157,41 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // FRONTEND SERVING (VITE DEV MIDDLEWARE OR PRODUCTION DIST)
   // ---------------------------------------------------------------------------
-  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE);
+  // Vercel serves the Vite build from its CDN. The Express application is
+  // used only for API requests there, avoiding a second competing frontend.
+  // Local development and standalone Cloud Run can still serve the frontend.
+  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE || process.env.VERCEL);
   const distDir = path.resolve(process.cwd(), 'dist');
 
-  if (!isProd) {
+  if (options.serveFrontend && !isProd) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else if (fs.existsSync(distDir)) {
+  } else if (options.serveFrontend && isProd && !process.env.VERCEL && fs.existsSync(distDir)) {
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Tanvi Call Assistant server listening on http://0.0.0.0:${PORT}`);
+  return app;
+}
+
+export async function startServer(): Promise<void> {
+  const app = await createExpressApp({ serveFrontend: true });
+  const port = Number.parseInt(process.env.PORT ?? '3000', 10);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Tanvi Call Assistant server listening on http://0.0.0.0:${port}`);
   });
 }
 
-startServer().catch((error) => {
-  console.error('Failed to start Tanvi Call Assistant server:', error);
-  process.exit(1);
-});
+// Vercel imports createExpressApp from its catch-all API Function. Do not
+// start a long-lived HTTP listener inside the serverless Function.
+if (!process.env.VERCEL) {
+  startServer().catch((error) => {
+    console.error('Failed to start Tanvi Call Assistant server:', error);
+    process.exit(1);
+  });
+}
