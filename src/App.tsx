@@ -1,0 +1,347 @@
+import { useCallback, useEffect, useState } from 'react';
+import { ConversationsView } from './components/ConversationsView';
+import { DeviceStatusView } from './components/DeviceStatusView';
+import { EnquiriesView } from './components/EnquiriesView';
+import { MessageLogsView } from './components/MessageLogsView';
+import { MissedCallsView } from './components/MissedCallsView';
+import { OverviewView } from './components/OverviewView';
+import { ScheduleView } from './components/ScheduleView';
+import { SettingsView } from './components/SettingsView';
+import { Sidebar } from './components/Sidebar';
+import { TestCallModal } from './components/TestCallModal';
+import { TopBar } from './components/TopBar';
+import type {
+  ClinicSettings,
+  ConsentSource,
+  ConsentStatus,
+  DashboardStatePayload,
+  DaySchedule,
+  EnquiryFollowUpStatus,
+  NavSection,
+} from './types/clinic';
+
+export default function App() {
+  const [activeSection, setActiveSection] = useState<NavSection>('overview');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [testCallModalOpen, setTestCallModalOpen] = useState(false);
+
+  const [data, setData] = useState<DashboardStatePayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+
+  const [selectedEnquiryId, setSelectedEnquiryId] = useState<string | null>(null);
+  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
+
+  const fetchDashboardState = useCallback(async () => {
+    try {
+      const response = await fetch('/api/dashboard/state');
+      if (!response.ok) {
+        throw new Error(`Server returned ${response.status}`);
+      }
+      const payload = (await response.json()) as DashboardStatePayload;
+      setData(payload);
+      setLoadError(null);
+    } catch (error) {
+      setLoadError(
+        error instanceof Error ? error.message : 'Unable to load dashboard state from backend.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchDashboardState();
+  }, [fetchDashboardState]);
+
+  function flashBanner(message: string) {
+    setStatusBanner(message);
+    window.setTimeout(() => {
+      setStatusBanner((prev) => (prev === message ? null : prev));
+    }, 6000);
+  }
+
+  async function handleUpdateEnquiry(
+    id: string,
+    patch: { followUpStatus: EnquiryFollowUpStatus; preferredDoctor: string; staffNotes: string }
+  ) {
+    const response = await fetch(`/api/enquiries/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!response.ok) {
+      throw new Error('Failed to update enquiry.');
+    }
+    await fetchDashboardState();
+    flashBanner('Patient enquiry follow-up status updated.');
+  }
+
+  async function handleSimulatePatientReply(
+    phoneNumber: string,
+    messageText: string,
+    scenarioOverride: 'sunday_ist' | 'weekday_ist' | 'now_ist'
+  ) {
+    const response = await fetch('/api/test/simulate-reply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phoneNumber, messageText, scenarioOverride }),
+    });
+    const resData = (await response.json()) as {
+      error?: string;
+      optedOut?: boolean;
+      autoAckSent?: boolean;
+    };
+    if (!response.ok) {
+      throw new Error(resData.error ?? 'Failed to simulate reply.');
+    }
+    await fetchDashboardState();
+    if (resData.optedOut) {
+      flashBanner(`Opt-out processed for ${phoneNumber}. Automated WhatsApp messages stopped.`);
+    } else if (resData.autoAckSent) {
+      flashBanner('Patient reply recorded and single automatic acknowledgement sent (Test Mode).');
+    } else {
+      flashBanner('Patient reply recorded (auto-acknowledgement already sent for this cycle).');
+    }
+  }
+
+  async function handleSaveConsent(payload: {
+    phoneNumber: string;
+    patientName: string;
+    status: ConsentStatus;
+    source: ConsentSource;
+    notes: string;
+  }) {
+    const response = await fetch('/api/consent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const resData = (await response.json()) as { error?: string };
+    if (!response.ok) {
+      throw new Error(resData.error ?? 'Unable to save consent record.');
+    }
+    await fetchDashboardState();
+    flashBanner(`Consent record saved for ${payload.phoneNumber}.`);
+  }
+
+  async function handleSendManualTemplate(phoneNumber: string, isSunday: boolean) {
+    const response = await fetch('/api/whatsapp/send-template', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phoneNumber,
+        templateType: isSunday ? 'sunday_closed' : 'weekday_missed',
+      }),
+    });
+    const resData = (await response.json()) as { error?: string; mode?: string };
+    await fetchDashboardState();
+    if (!response.ok) {
+      flashBanner(resData.error ?? 'Template dispatch blocked by compliance gate.');
+      return;
+    }
+    flashBanner(`Approved template dispatched to ${phoneNumber} (${resData.mode ?? 'test'} mode).`);
+  }
+
+  async function handleSaveSchedule(schedule: DaySchedule[]) {
+    const response = await fetch('/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ schedule }),
+    });
+    if (!response.ok) {
+      throw new Error('Failed to save schedule.');
+    }
+    await fetchDashboardState();
+    flashBanner('Clinic working schedule updated.');
+  }
+
+  async function handleSaveSettings(patch: Partial<ClinicSettings>) {
+    const response = await fetch('/api/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!response.ok) {
+      throw new Error('Failed to save settings.');
+    }
+    await fetchDashboardState();
+    flashBanner('Clinic configuration saved.');
+  }
+
+  async function handleGenerateDeviceToken(deviceId: string) {
+    const response = await fetch('/api/devices/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId }),
+    });
+    if (!response.ok) return null;
+    const resData = (await response.json()) as {
+      bearerTokenOneTimeDisplay: string;
+      warning: string;
+    };
+    await fetchDashboardState();
+    flashBanner('Test-mode Android companion device token issued.');
+    return resData;
+  }
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-white flex items-center justify-center p-6">
+        <div className="text-center space-y-2">
+          <p className="text-sm font-semibold text-zinc-950">Tanvi Call Assistant</p>
+          <p className="text-xs text-zinc-500">Loading clinic dashboard...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError || !data) {
+    return (
+      <div className="min-h-screen bg-white flex items-center justify-center p-6">
+        <div className="max-w-md border border-zinc-200 rounded-lg p-6 space-y-4 text-center">
+          <p className="text-sm font-semibold text-zinc-950">Unable to connect to backend</p>
+          <p className="text-xs text-red-700">{loadError ?? 'Dashboard state unavailable.'}</p>
+          <button
+            type="button"
+            onClick={fetchDashboardState}
+            className="px-4 py-2 text-xs font-medium text-white bg-zinc-900 rounded-md hover:bg-zinc-800 cursor-pointer"
+          >
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-white text-zinc-900 flex">
+      <Sidebar
+        activeSection={activeSection}
+        onSelect={setActiveSection}
+        openEnquiriesCount={data.metrics.openEnquiries + data.metrics.pendingCallbacks}
+        mobileOpen={mobileNavOpen}
+        onCloseMobile={() => setMobileNavOpen(false)}
+      />
+
+      <div className="flex-1 min-w-0 flex flex-col">
+        <TopBar
+          activeSection={activeSection}
+          system={data.system}
+          onOpenMobileNav={() => setMobileNavOpen(true)}
+          onOpenTestCall={() => setTestCallModalOpen(true)}
+        />
+
+        {statusBanner && (
+          <div
+            role="status"
+            className="px-4 sm:px-6 lg:px-8 py-2.5 bg-zinc-900 text-white text-xs flex items-center justify-between gap-4"
+          >
+            <span>{statusBanner}</span>
+            <button
+              type="button"
+              onClick={() => setStatusBanner(null)}
+              className="text-zinc-300 hover:text-white underline cursor-pointer shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 lg:py-8 max-w-[1440px] w-full">
+          {activeSection === 'overview' && (
+            <OverviewView
+              data={data}
+              onNavigate={setActiveSection}
+              onOpenEnquiry={(enquiryId) => {
+                setSelectedEnquiryId(enquiryId);
+                setActiveSection('enquiries');
+              }}
+            />
+          )}
+
+          {activeSection === 'missed-calls' && (
+            <MissedCallsView
+              calls={data.calls}
+              onOpenTestCall={() => setTestCallModalOpen(true)}
+              onSendManualTemplate={handleSendManualTemplate}
+              onRecordConsent={async (phoneNumber, callerName) => {
+                await handleSaveConsent({
+                  phoneNumber,
+                  patientName: callerName,
+                  status: 'opted_in',
+                  source: 'front_desk_registration',
+                  notes: 'Documented by reception staff from Missed Calls log.',
+                });
+              }}
+            />
+          )}
+
+          {activeSection === 'enquiries' && (
+            <EnquiriesView
+              enquiries={data.enquiries}
+              initialSelectedId={selectedEnquiryId}
+              onClearInitialSelected={() => setSelectedEnquiryId(null)}
+              onUpdateEnquiry={handleUpdateEnquiry}
+              onOpenConversation={(convId) => {
+                setSelectedConversationId(convId);
+                setActiveSection('conversations');
+              }}
+            />
+          )}
+
+          {activeSection === 'conversations' && (
+            <ConversationsView
+              conversations={data.conversations}
+              messages={data.messages}
+              initialConversationId={selectedConversationId}
+              onClearInitialConversation={() => setSelectedConversationId(null)}
+              onSimulatePatientReply={handleSimulatePatientReply}
+            />
+          )}
+
+          {activeSection === 'message-logs' && (
+            <MessageLogsView
+              messages={data.messages}
+              consentRecords={data.consentRecords}
+              onSaveConsent={handleSaveConsent}
+            />
+          )}
+
+          {activeSection === 'schedule' && (
+            <ScheduleView
+              settings={data.settings}
+              system={data.system}
+              onSaveSchedule={handleSaveSchedule}
+            />
+          )}
+
+          {activeSection === 'devices' && (
+            <DeviceStatusView
+              devices={data.devices}
+              onGenerateDeviceToken={handleGenerateDeviceToken}
+            />
+          )}
+
+          {activeSection === 'settings' && (
+            <SettingsView
+              settings={data.settings}
+              system={data.system}
+              onSaveSettings={handleSaveSettings}
+            />
+          )}
+        </main>
+      </div>
+
+      <TestCallModal
+        open={testCallModalOpen}
+        onClose={() => setTestCallModalOpen(false)}
+        onSubmitted={async (summary) => {
+          await fetchDashboardState();
+          flashBanner(summary);
+        }}
+      />
+    </div>
+  );
+}
