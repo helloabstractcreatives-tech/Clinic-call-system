@@ -71,6 +71,10 @@ export class ClinicStore {
   private persistenceError: string | null = null;
   private readonly persistedFingerprints = new Map<string, string>();
 
+  private isProductionRuntime(): boolean {
+    return process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE);
+  }
+
   private getCollectionBindings(): Array<{
     name: string;
     get: () => Array<{ id: string }>;
@@ -134,7 +138,7 @@ export class ClinicStore {
     } catch (error) {
       this.firestore = null;
       this.firebaseProjectId = null;
-      if (process.env.NODE_ENV === 'production') {
+      if (this.isProductionRuntime()) {
         throw error;
       }
       console.warn(
@@ -268,7 +272,7 @@ export class ClinicStore {
       },
     ];
 
-    if (process.env.NODE_ENV !== 'production') this.loadFromDisk();
+    if (!this.isProductionRuntime()) this.loadFromDisk();
   }
 
   private loadFromDisk(): void {
@@ -386,7 +390,7 @@ export class ClinicStore {
 
   public saveToDisk(): void {
     if (!this.firestore) {
-      if (process.env.NODE_ENV !== 'production') this.saveLocalSnapshot();
+      if (!this.isProductionRuntime()) this.saveLocalSnapshot();
       return;
     }
 
@@ -424,7 +428,7 @@ export class ClinicStore {
 
   public async flush(): Promise<void> {
     await this.persistenceQueue;
-    if (process.env.NODE_ENV === 'production' && !this.firestore) {
+    if (this.isProductionRuntime() && !this.firestore) {
       throw new Error('Firestore is not connected; refusing to report a successful data write.');
     }
     if (this.persistenceError) {
@@ -460,6 +464,8 @@ export class ClinicStore {
 
     const missingSecrets: string[] = [];
     if (!macrodroidSecretConfigured) missingSecrets.push('MACRODROID_DEVICE_SECRET');
+    if (!(process.env.CLINIC_ADMIN_EMAILS ?? '').trim()) missingSecrets.push('CLINIC_ADMIN_EMAILS');
+    if (!fbStatus.connected) missingSecrets.push('FIREBASE_PROJECT_ID / Firestore Admin access');
     if (!waConfig.accessToken) missingSecrets.push('WHATSAPP_ACCESS_TOKEN');
     if (!waConfig.phoneNumberId) missingSecrets.push('WHATSAPP_PHONE_NUMBER_ID');
     if (!waConfig.appSecret) missingSecrets.push('WHATSAPP_APP_SECRET');
