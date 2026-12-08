@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { sendPasswordResetEmail, signInWithEmailAndPassword } from 'firebase/auth';
+import { sendEmailVerification, sendPasswordResetEmail, signInWithEmailAndPassword, signOut } from 'firebase/auth';
 import { ArrowRight, LockKeyhole, Mail, ShieldCheck } from 'lucide-react';
 import { firebaseAuth } from '../lib/firebaseClient';
 
@@ -20,7 +20,12 @@ export function LoginView() {
     setNotice(null);
 
     try {
-      await signInWithEmailAndPassword(firebaseAuth, email.trim(), password);
+      const credential = await signInWithEmailAndPassword(firebaseAuth, email.trim(), password);
+      if (!credential.user.emailVerified) {
+        await sendEmailVerification(credential.user);
+        await signOut(firebaseAuth);
+        setNotice('Please verify your email address using the link we just sent, then sign in again.');
+      }
     } catch (signInError) {
       const code = (signInError as { code?: string }).code;
       if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
