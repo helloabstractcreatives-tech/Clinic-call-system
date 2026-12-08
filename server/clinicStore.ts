@@ -45,10 +45,9 @@ const DATA_DIR = path.resolve(process.cwd(), '.data');
 const DATA_FILE = path.join(DATA_DIR, 'clinic-state.json');
 
 /**
- * Clean production data store mirroring all 10 Firestore collections.
- * Contains ZERO simulated/demo patient records. Persists live configuration,
- * consent records, real MacroDroid missed-call events, and real Meta WhatsApp
- * webhook records cleanly on disk until Firestore provisioning is completed.
+ * Production clinic store backed by Firestore. The JSON file is used only for
+ * local previews when Firebase is not configured; deployed instances fail
+ * closed instead of relying on an ephemeral filesystem.
  */
 export class ClinicStore {
   public users: StaffUser[];
@@ -119,6 +118,17 @@ export class ClinicStore {
             JSON.stringify(doc.data())
           );
         }
+      }
+
+      const implicitInitiationConsents = this.consentRecords.filter(
+        (record) => record.source === 'patient_whatsapp_initiation' && record.status === 'opted_in'
+      );
+      for (const consent of implicitInitiationConsents) {
+        consent.status = 'no_consent';
+        consent.documentedAt = null;
+        consent.notes = 'Migrated: an inbound WhatsApp conversation alone is not ongoing business-initiated opt-in.';
+        const conversation = this.conversations.find((item) => item.phoneNumber === consent.phoneNumber);
+        if (conversation) conversation.consentStatus = 'no_consent';
       }
 
       const metadata = await this.firestore.collection('_system').doc('state').get();
