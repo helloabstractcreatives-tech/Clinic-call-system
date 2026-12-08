@@ -574,7 +574,7 @@ async function startServer() {
           autoAckSentForLatestCycle: false,
           unreadCount: 0,
           scenario: templateDecision.scenario,
-          consentStatus: existingConsent?.status ?? 'opted_in',
+          consentStatus: existingConsent?.status ?? 'no_consent',
         };
         store.conversations.unshift(conversation);
       } else {
