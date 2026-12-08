@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { getAdminAuth, getAdminFirestore } from './server/firebaseAdmin';
 import { createServer as createViteServer } from 'vite';
 import {
   OPT_OUT_CONFIRMATION_MESSAGE,
@@ -39,6 +40,102 @@ dotenv.config();
 
 interface RawBodyRequest extends Request {
   rawBody?: Buffer;
+}
+
+type ClinicRole = 'admin' | 'staff';
+
+interface ClinicSessionUser {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: ClinicRole;
+}
+
+interface AuthenticatedRequest extends Request {
+  clinicUser?: ClinicSessionUser;
+}
+
+async function authenticateClinicRequest(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+  requiredRole: 'staff' | 'admin'
+): Promise<void> {
+  const authorization = req.header('authorization') ?? '';
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  if (!match?.[1]) {
+    res.status(401).json({ error: 'Sign in with an authorised clinic account to continue.' });
+    return;
+  }
+
+  try {
+    const decoded = await getAdminAuth().verifyIdToken(match[1]);
+    const email = (decoded.email ?? '').trim().toLowerCase();
+    if (!email || decoded.email_verified !== true) {
+      res.status(403).json({ error: 'A verified clinic email address is required.' });
+      return;
+    }
+
+    const adminEmails = new Set(
+      (process.env.CLINIC_ADMIN_EMAILS ?? '')
+        .split(',')
+        .map((value) => value.trim().toLowerCase())
+        .filter(Boolean)
+    );
+
+    let role: ClinicRole | null = null;
+    let displayName = typeof decoded.name === 'string' ? decoded.name : email;
+
+    if (adminEmails.has(email)) {
+      role = 'admin';
+    } else {
+      const userSnapshot = await getAdminFirestore().collection('users').doc(decoded.uid).get();
+      const profile = userSnapshot.data();
+      if (
+        userSnapshot.exists &&
+        profile?.active === true &&
+        (profile.role === 'admin' || profile.role === 'staff')
+      ) {
+        role = profile.role;
+        if (typeof profile.displayName === 'string' && profile.displayName.trim()) {
+          displayName = profile.displayName.trim();
+        }
+      }
+    }
+
+    if (!role) {
+      res.status(403).json({ error: 'This account is not authorised for the clinic dashboard.' });
+      return;
+    }
+    if (requiredRole === 'admin' && role !== 'admin') {
+      res.status(403).json({ error: 'Administrator permission is required for this action.' });
+      return;
+    }
+
+    (req as AuthenticatedRequest).clinicUser = {
+      uid: decoded.uid,
+      email,
+      displayName,
+      role,
+    };
+    next();
+  } catch (error) {
+    const code = (error as { code?: string })?.code ?? '';
+    if (String(code).startsWith('auth/')) {
+      res.status(401).json({ error: 'Your session has expired. Sign in again.' });
+      return;
+    }
+    console.error('Clinic authentication failed:', error);
+    res.status(503).json({ error: 'Firebase Authentication is temporarily unavailable.' });
+  }
+}
+
+function requireClinicStaff(req: Request, res: Response, next: NextFunction): void {
+  void authenticateClinicRequest(req, res, next, 'staff');
+}
+
+function requireClinicAdmin(req: Request, res: Response, next: NextFunction): void {
+  void authenticateClinicRequest(req, res, next, 'admin');
 }
 
 const store = new ClinicStore();
@@ -145,7 +242,8 @@ async function processInboundWhatsAppMessage(params: {
 
   const normalizedPhone = normalizeIndianPhone(params.fromPhoneRaw) ?? params.fromPhoneRaw;
   const cleanText = params.textBody.trim().slice(0, 2000);
-  const timestampIso = new Date(params.timestampIso).toISOString();
+  const parsedTimestamp = new Date(params.timestampIso);
+  const timestampIso = Number.isNaN(parsedTimestamp.getTime()) ? new Date().toISOString() : parsedTimestamp.toISOString();
   const timeInfo = getKolkataTimeInfo(timestampIso);
 
   let consent = store.consentRecords.find((c) => c.phoneNumber === normalizedPhone);
@@ -164,7 +262,7 @@ async function processInboundWhatsAppMessage(params: {
       autoAckSentForLatestCycle: false,
       unreadCount: 1,
       scenario: timeInfo.isSunday ? 'sunday_closed' : 'weekday_missed',
-      consentStatus: consent?.status ?? 'opted_in',
+      consentStatus: consent?.status ?? 'no_consent',
     };
     store.conversations.unshift(conversation);
   } else {
@@ -241,25 +339,13 @@ async function processInboundWhatsAppMessage(params: {
       `${normalizedPhone} marked opted_out; future automated templates blocked.`
     );
 
+    await store.flush();
     return { idempotentReplay: false, optedOut: true, autoAckSent: false, enquiry: null };
   }
 
-  // Patient initiated or replied via WhatsApp -> document opt-in if no record exists
-  if (!consent) {
-    consent = {
-      id: `consent_${crypto.randomBytes(5).toString('hex')}`,
-      phoneNumber: normalizedPhone,
-      patientName: callerName,
-      status: 'opted_in',
-      source: 'patient_whatsapp_initiation',
-      documentedAt: timestampIso,
-      optedOutAt: null,
-      recordedBy: 'Meta WhatsApp Webhook',
-      notes: 'Patient messaged clinic WhatsApp Business number directly.',
-    };
-    store.consentRecords.unshift(consent);
-    conversation.consentStatus = 'opted_in';
-  }
+  // A patient-initiated conversation permits a reply inside the 24-hour
+  // customer-service window, but does not grant ongoing business-initiated opt-in.
+  // Only a separately documented clinic consent record can authorise future templates.
 
   // Save structured patient enquiry (default status: pending)
   const latestCall = store.calls.find((c) => c.callerPhone === normalizedPhone);
@@ -290,7 +376,7 @@ async function processInboundWhatsAppMessage(params: {
 
   // Send AT MOST ONE real automatic acknowledgement inside Meta's 24-hour customer service window
   let autoAckSent = false;
-  const windowCheck = isWithinCustomerServiceWindow(conversation.lastInboundAtIso, timestampIso);
+  const windowCheck = isWithinCustomerServiceWindow(conversation.lastInboundAtIso, new Date().toISOString());
   if (!conversation.autoAckSentForLatestCycle && windowCheck.isOpen) {
     const ackSelection = selectAcknowledgementMessage(timestampIso, store.settings);
     const ackResult = await sendWhatsAppSessionText({
@@ -327,10 +413,12 @@ async function processInboundWhatsAppMessage(params: {
     `${normalizedPhone} (${timeInfo.weekday}) — ${autoAckSent ? '1 automatic acknowledgement sent via Meta Cloud API' : 'saved (acknowledgement not re-sent)'}`
   );
 
+  await store.flush();
   return { idempotentReplay: false, optedOut: false, autoAckSent, enquiry };
 }
 
 async function startServer() {
+  await store.initialize();
   const app = express();
   const PORT = Number.parseInt(process.env.PORT ?? '3000', 10);
 
@@ -368,7 +456,11 @@ async function startServer() {
     });
   });
 
-  app.get('/api/dashboard/state', (req, res) => {
+  app.get('/api/auth/me', requireClinicStaff, (req, res) => {
+    res.json({ user: (req as AuthenticatedRequest).clinicUser });
+  });
+
+  app.get('/api/dashboard/state', requireClinicStaff, (req, res) => {
     res.json(store.getDashboardState(resolveRequestBaseUrl(req)));
   });
 
@@ -376,6 +468,7 @@ async function startServer() {
   // 2. MACRODROID MISSED-CALL ENDPOINT (POST /api/call-events)
   // ---------------------------------------------------------------------------
   app.post('/api/call-events', async (req: RawBodyRequest, res: Response) => {
+    try {
     const body = (req.body ?? {}) as Record<string, unknown>;
 
     const deviceId = String(body.deviceId ?? body.device_id ?? '').trim();
@@ -578,6 +671,7 @@ async function startServer() {
       'call_event',
       `${normalizedPhone} — ${whatsappStatus.replace(/_/g, ' ')}`
     );
+    await store.flush();
 
     res.status(201).json({
       accepted: true,
@@ -585,6 +679,10 @@ async function startServer() {
       call: callRecord,
       scenario: templateDecision.scenario,
     });
+    } catch (error) {
+      console.error('MacroDroid call event failed:', error);
+      if (!res.headersSent) res.status(500).json({ error: 'Request could not be processed or persisted.' });
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -612,6 +710,7 @@ async function startServer() {
   });
 
   app.post('/api/webhooks/whatsapp', async (req: RawBodyRequest, res: Response) => {
+    try {
     const waConfig = getWhatsAppConfig();
     if (!waConfig.appSecret) {
       res.status(503).json({
@@ -695,32 +794,40 @@ async function startServer() {
             ? new Date(Number.parseInt(msg.timestamp, 10) * 1000).toISOString()
             : new Date().toISOString();
 
-          await processInboundWhatsAppMessage({
-            wamid: msg.id,
-            fromPhoneRaw: msg.from,
-            textBody,
-            timestampIso: tsIso,
-          });
+          try {
+            await processInboundWhatsAppMessage({
+              wamid: msg.id,
+              fromPhoneRaw: msg.from,
+              textBody,
+              timestampIso: tsIso,
+            });
+          } catch (error) {
+            store.processedWebhookMessageIds.delete(msg.id);
+            throw error;
+          }
           processedMessages += 1;
         }
       }
     }
 
-    if (processedStatuses > 0) {
-      store.saveToDisk();
-    }
+    if (processedStatuses > 0) store.saveToDisk();
+    await store.flush();
 
     res.status(200).json({
       received: true,
       processedMessages,
       processedStatuses,
     });
+    } catch (error) {
+      console.error('Meta WhatsApp webhook failed:', error);
+      if (!res.headersSent) res.status(500).json({ error: 'Request could not be processed or persisted.' });
+    }
   });
 
   // ---------------------------------------------------------------------------
   // 4. OFFICIAL TEMPLATE SEND ENDPOINT (REAL META API ONLY, OPT-IN ENFORCED)
   // ---------------------------------------------------------------------------
-  app.post('/api/whatsapp/send-template', requireSameOriginMutation, async (req: Request, res: Response) => {
+  app.post('/api/whatsapp/send-template', requireClinicAdmin, requireSameOriginMutation, async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as {
       phoneNumber?: string;
       templateType?: 'sunday_closed' | 'weekday_missed';
@@ -803,6 +910,7 @@ async function startServer() {
       'whatsapp',
       `${templateName} -> ${normalizedPhone} (${sendRes.deliveryStatus})`
     );
+    await store.flush();
 
     res.status(sendRes.ok ? 200 : 502).json({
       ok: sendRes.ok,
@@ -814,7 +922,7 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // 5. ADMIN ROUTES (ENQUIRIES: pending/contacted/resolved, CONSENT, SETTINGS)
   // ---------------------------------------------------------------------------
-  app.patch('/api/enquiries/:id', requireSameOriginMutation, (req: Request, res: Response) => {
+  app.patch('/api/enquiries/:id', requireClinicStaff, requireSameOriginMutation, (req: Request, res: Response) => {
     const enquiry = store.enquiries.find((e) => e.id === req.params.id);
     if (!enquiry) {
       res.status(404).json({ error: 'Enquiry not found.' });
@@ -849,11 +957,12 @@ async function startServer() {
       'enquiry',
       `${enquiry.callerName} marked ${enquiry.followUpStatus}.`
     );
+    await store.flush();
 
     res.json({ ok: true, enquiry });
   });
 
-  app.post('/api/consent', requireSameOriginMutation, (req: Request, res: Response) => {
+  app.post('/api/consent', requireClinicAdmin, requireSameOriginMutation, (req: Request, res: Response) => {
     const body = (req.body ?? {}) as {
       phoneNumber?: string;
       patientName?: string;
@@ -869,10 +978,26 @@ async function startServer() {
     }
 
     const allowedStatuses: ConsentStatus[] = ['opted_in', 'opted_out', 'no_consent'];
-    const status: ConsentStatus = allowedStatuses.includes(body.status as ConsentStatus)
-      ? (body.status as ConsentStatus)
-      : 'opted_in';
-    const source: ConsentSource = body.source ?? 'front_desk_registration';
+    const allowedSources: ConsentSource[] = [
+      'front_desk_registration',
+      'clinic_intake_form',
+      'none_recorded',
+      'whatsapp_stop_keyword',
+    ];
+    if (!allowedStatuses.includes(body.status as ConsentStatus)) {
+      res.status(400).json({ error: 'Choose a valid consent status.' });
+      return;
+    }
+    const status = body.status as ConsentStatus;
+    const source = body.source as ConsentSource;
+    if (!allowedSources.includes(source)) {
+      res.status(400).json({ error: 'Use a documented clinic consent source. A WhatsApp message alone is not ongoing opt-in.' });
+      return;
+    }
+    if (status === 'opted_in' && !['front_desk_registration', 'clinic_intake_form'].includes(source)) {
+      res.status(400).json({ error: 'Opt-in must be documented through front-desk registration or the clinic intake form.' });
+      return;
+    }
     const nowIso = new Date().toISOString();
 
     let record = store.consentRecords.find((c) => c.phoneNumber === normalizedPhone);
@@ -909,11 +1034,12 @@ async function startServer() {
       'consent',
       `${normalizedPhone} -> ${status.replace(/_/g, ' ')} (${source.replace(/_/g, ' ')})`
     );
+    await store.flush();
 
     res.status(200).json({ ok: true, consent: record });
   });
 
-  app.patch('/api/settings', requireSameOriginMutation, (req: Request, res: Response) => {
+  app.patch('/api/settings', requireClinicAdmin, requireSameOriginMutation, (req: Request, res: Response) => {
     const patch = (req.body ?? {}) as Partial<ClinicSettings>;
 
     if (Array.isArray(patch.schedule) && patch.schedule.length === 7) {
@@ -986,6 +1112,7 @@ async function startServer() {
       'settings',
       `Updated schedule/messages/suppression (${store.settings.duplicateSuppressionMinutes} min).`
     );
+    await store.flush();
 
     res.json({ ok: true, settings: store.settings });
   });
