@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import { LoginView } from './components/LoginView';
+import { firebaseAuth, firebaseClientConfigured } from './lib/firebaseClient';
 import { ConversationsView } from './components/ConversationsView';
 import { DeviceStatusView } from './components/DeviceStatusView';
 import { EnquiriesView } from './components/EnquiriesView';
@@ -20,6 +23,8 @@ import type {
 } from './types/clinic';
 
 export default function App() {
+  const [authLoading, setAuthLoading] = useState(true);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -33,7 +38,7 @@ export default function App() {
 
   const fetchDashboardState = useCallback(async () => {
     try {
-      const response = await fetch('/api/dashboard/state');
+      const response = await authenticatedFetch('/api/dashboard/state');
       if (!response.ok) {
         throw new Error(`Server returned ${response.status}`);
       }
@@ -50,8 +55,29 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetchDashboardState();
-  }, [fetchDashboardState]);
+    if (!firebaseAuth) {
+      setAuthLoading(false);
+      return;
+    }
+
+    return onAuthStateChanged(firebaseAuth, (user) => {
+      setCurrentUser(user);
+      setAuthLoading(false);
+      setLoading(Boolean(user));
+      if (!user) {
+        setData(null);
+        setLoadError(null);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (currentUser) {
+      void fetchDashboardState();
+    } else if (!authLoading) {
+      setLoading(false);
+    }
+  }, [currentUser, authLoading, fetchDashboardState]);
 
   function flashBanner(message: string) {
     setStatusBanner(message);
@@ -64,7 +90,7 @@ export default function App() {
     id: string,
     patch: { followUpStatus: EnquiryFollowUpStatus; preferredDoctor: string; staffNotes: string }
   ) {
-    const response = await fetch(`/api/enquiries/${encodeURIComponent(id)}`, {
+    const response = await authenticatedFetch(`/api/enquiries/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -83,7 +109,7 @@ export default function App() {
     source: ConsentSource;
     notes: string;
   }) {
-    const response = await fetch('/api/consent', {
+    const response = await authenticatedFetch('/api/consent', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -97,7 +123,7 @@ export default function App() {
   }
 
   async function handleSendManualTemplate(phoneNumber: string, isSunday: boolean) {
-    const response = await fetch('/api/whatsapp/send-template', {
+    const response = await authenticatedFetch('/api/whatsapp/send-template', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -115,7 +141,7 @@ export default function App() {
   }
 
   async function handleSaveSchedule(schedule: DaySchedule[]) {
-    const response = await fetch('/api/settings', {
+    const response = await authenticatedFetch('/api/settings', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ schedule }),
@@ -128,7 +154,7 @@ export default function App() {
   }
 
   async function handleSaveSettings(patch: Partial<ClinicSettings>) {
-    const response = await fetch('/api/settings', {
+    const response = await authenticatedFetch('/api/settings', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -138,6 +164,44 @@ export default function App() {
     }
     await fetchDashboardState();
     flashBanner('Clinic configuration saved.');
+  }
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-white flex items-center justify-center p-6">
+        <div className="text-center space-y-2">
+          <p className="text-sm font-semibold text-zinc-950">Tanvi Call Assistant</p>
+          <p className="text-xs text-zinc-500">Checking secure clinic session…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!firebaseClientConfigured || !firebaseAuth) {
+    return (
+      <div className="min-h-screen bg-zinc-100 flex items-center justify-center p-6">
+        <div className="max-w-lg rounded-xl border border-zinc-200 bg-white p-7 space-y-3">
+          <h1 className="text-lg font-semibold text-zinc-950">Firebase sign-in is not configured</h1>
+          <p className="text-sm text-zinc-600">
+            Add the Firebase Web App settings to the build environment before the dashboard can be opened.
+            These values are public Firebase app configuration, not server secrets.
+          </p>
+          <p className="rounded-lg bg-zinc-50 p-3 font-mono text-xs text-zinc-700 leading-6">
+            VITE_FIREBASE_API_KEY<br />
+            VITE_FIREBASE_AUTH_DOMAIN<br />
+            VITE_FIREBASE_PROJECT_ID<br />
+            VITE_FIREBASE_APP_ID
+          </p>
+          <p className="text-xs text-zinc-500">
+            Enable Email/Password sign-in in Firebase Authentication. The backend separately checks the authorised clinic email and staff role.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return <LoginView />;
   }
 
   if (loading) {
@@ -185,6 +249,10 @@ export default function App() {
           system={data.system}
           onOpenMobileNav={() => setMobileNavOpen(true)}
           onOpenMacroDroidGuide={() => setActiveSection('devices')}
+          userEmail={currentUser.email ?? ''}
+          onSignOut={() => {
+            if (firebaseAuth) void signOut(firebaseAuth);
+          }}
         />
 
         {statusBanner && (
