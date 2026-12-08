@@ -6,7 +6,7 @@ This guide explains every configuration step in plain language for deploying **T
 
 ## 1. Public HTTPS Endpoints
 
-Once deployed (Google Cloud Run or AI Studio Shared App), your server exposes two live HTTPS endpoints:
+Once deployed on Vercel, the Vite frontend is served by the CDN and the Express API is exposed through a catch-all Vercel Function. The same domain exposes these HTTPS endpoints:
 
 | Integration | Method | Endpoint Path | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -18,11 +18,16 @@ Once deployed (Google Cloud Run or AI Studio Shared App), your server exposes tw
 
 ## 2. Required Server-Side Secrets (Never Put in Frontend Code)
 
-Configure these environment variables in your **Cloud Run / AI Studio Secrets** panel:
+Configure these environment variables in **Vercel → Project Settings → Environment Variables**. Add server-side values to Preview and Production. Never use a `VITE_` prefix for secrets.
 
 | Secret Name | Where to Get It | Purpose |
 | :--- | :--- | :--- |
 | `APP_URL` | Your deployed HTTPS URL (e.g. `https://...run.app`) | Displayed cleanly in the dashboard for MacroDroid & Meta setup. |
+| `FIREBASE_PROJECT_ID` | Firebase Console -> Project settings -> General -> Project ID | Selects the Firebase project used by the server Admin SDK. |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | Firebase Console -> Project settings -> Service Accounts -> Generate new private key | Full service-account JSON stored as a Vercel server-side environment variable. Never commit or share the key. |
+| `CLINIC_ADMIN_EMAILS` | The clinic administrator's verified sign-in email (comma-separated) | Bootstraps the first administrator. All other staff require an active `users/{uid}` record. |
+| `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID` | Firebase Console -> Project settings -> General -> Your apps -> Web app | Public Firebase Web App configuration used only for Firebase Authentication in the browser. |
+| `VITE_FIREBASE_MESSAGING_SENDER_ID` | Firebase Web App configuration | Optional Firebase client configuration value. |
 | `CLINIC_TIMEZONE` | `Asia/Kolkata` | Ensures exact Kurnool / IST weekday & Sunday closed detection. |
 | `MACRODROID_DEVICE_SECRET` | Generate a random 32+ character password | Matches the `X-Tanvi-Device-Secret` header configured in MacroDroid. |
 | `MACRODROID_AUTHORIZED_DEVICE_IDS` | `clinic-kurnool-phone-01` | Restricts `/api/call-events` strictly to authorized clinic handset ID(s). |
@@ -73,19 +78,31 @@ Configure these environment variables in your **Cloud Run / AI Studio Secrets** 
 
 ## 4. Firebase Authentication & Cloud Firestore Setup
 
-- **Recommended Firestore Region:** `asia-south1` (Mumbai) for low latency from Kurnool, Andhra Pradesh.
-- **Database Blueprint:** All 10 collections (`users`, `clinicSettings`, `devices`, `calls`, `patients`, `consentRecords`, `conversations`, `messages`, `enquiries`, `activityLogs`) are defined in `firebase-blueprint.json`.
-- **Security Rules:** Hardened role-based rules are prepared in `firestore.rules` (enforcing verified email sign-in, strict staff/admin roles, schema checks, and zero blanket public reads).
-- **Important Note on Server-Side Firestore Access:** If you deploy on a user-owned Google Cloud / Firebase project, grant the Cloud Run service account the `roles/datastore.user` IAM role so `/api/call-events` and `/api/webhooks/whatsapp` can read and write Firestore directly via the Firebase Admin SDK.
+1. Create or select a Firebase project and create the Firestore database in `asia-south1` (Mumbai) before deploying.
+2. Enable **Authentication -> Sign-in method -> Email/Password**. Create the administrator account and verify its email address.
+3. Set `FIREBASE_PROJECT_ID` and the five `VITE_FIREBASE_*` Web App values shown in the environment table. The Web App values are public configuration, not API secrets.
+4. Set `CLINIC_ADMIN_EMAILS` to the first administrator's verified email address. Do not put staff emails in this variable unless they should have full administrator access.
+5. For each additional staff member, create their Firebase Authentication account, verify their email, then create `users/{uid}` in Firestore with:
+   - `email`: their verified email address
+   - `displayName`: their name
+   - `role`: `staff`
+   - `active`: `true`
+   - `createdAt`: an ISO-8601 timestamp
+6. For Vercel hosting, create a Firebase service account with the minimum required Firestore and Firebase Authentication permissions. Download its JSON key and store the entire JSON contents in Vercel as `FIREBASE_SERVICE_ACCOUNT_JSON` (Preview and Production). Also set `FIREBASE_PROJECT_ID=tanvi-call-assistant`. Never upload the JSON key to GitHub or expose it in the browser.
+7. Deploy `firestore.rules`. These rules deliberately deny all direct browser database access. The Express API verifies Firebase ID tokens and roles, and the server Admin SDK performs database reads and writes.
+
+**Vercel API routing:** `api/[...path].ts` sends `/api/*` requests to the existing Express application. The function disables Vercel's automatic body parser so Meta webhook signature verification receives the original raw bytes. The Vite frontend continues to be served from the static deployment.\n\n**Persistence:** Production startup now requires Firestore. It will not silently fall back to the instance-local `.data/clinic-state.json` file. The local file is retained only for non-production previews.
+
+**Collections:** The 10 clinic collections are defined in `firebase-blueprint.json`; the server also uses an internal `_system/state` document for webhook/call idempotency keys.
 
 ---
 
 ## 5. End-to-End Verification Checklist
 
-1. `GET /api/health` returns `200 OK` with `timezone: "Asia/Kolkata"` and zero `missingSecrets`.
+1. `GET /api/health` returns `200 OK` with `timezone: "Asia/Kolkata"`; `/api/dashboard/state` returns `401` without a Firebase ID token.
 2. `POST /api/call-events` without `X-Tanvi-Device-Secret` returns `401 Unauthorized`.
 3. `POST /api/call-events` with valid secret + opted-in caller dispatches the approved template via Meta Cloud API and logs the call.
 4. Repeating the identical `POST /api/call-events` returns `409 Conflict` (duplicate rejected).
-5. Patient replies on WhatsApp -> verified `POST /api/webhooks/whatsapp` saves the message, creates a `pending` enquiry in the dashboard, and sends exactly **1** automatic acknowledgement.
+5. Patient replies on WhatsApp -> verified `POST /api/webhooks/whatsapp` saves the message, creates a `pending` enquiry in the dashboard, and sends at most **1** automatic acknowledgement inside the actual 24-hour customer-service window. A patient message does not grant ongoing business-initiated opt-in.
 6. Clinic staff update the enquiry from **Pending** -> **Contacted** -> **Resolved** in the dashboard.
 7. Patient replies `STOP` -> consent updates to `opted_out` and subsequent missed calls are blocked from sending WhatsApp templates.

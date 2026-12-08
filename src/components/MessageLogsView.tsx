@@ -331,7 +331,7 @@ export function MessageLogsView({
               >
                 <option value="front_desk_registration">Front Desk Registration</option>
                 <option value="clinic_intake_form">Clinic Intake Form</option>
-                <option value="patient_whatsapp_initiation">Patient WhatsApp Initiation</option>
+                <option value="none_recorded">No consent recorded</option>
                 <option value="whatsapp_stop_keyword">WhatsApp STOP Keyword</option>
               </select>
             </div>

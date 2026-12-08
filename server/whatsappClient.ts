@@ -15,7 +15,7 @@ export function getWhatsAppConfig(): WhatsAppRuntimeConfig {
   const businessAccountId = (process.env.WHATSAPP_BUSINESS_ACCOUNT_ID ?? '').trim();
   const appSecret = (process.env.WHATSAPP_APP_SECRET ?? '').trim();
   const webhookVerifyToken = (process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN ?? '').trim();
-  const apiVersion = (process.env.WHATSAPP_API_VERSION ?? 'v21.0').trim();
+  const apiVersion = (process.env.WHATSAPP_API_VERSION ?? 'v25.0').trim();
 
   const credentialsConfigured = Boolean(accessToken && phoneNumberId);
   const webhookConfigured = Boolean(appSecret && webhookVerifyToken);
@@ -70,7 +70,7 @@ export async function sendWhatsAppTemplate(params: {
   }
 
   const recipientDigits = params.toPhoneE164.replace(/[^\d]/g, '');
-  const safeVersion = /^v\d+\.\d+$/.test(config.apiVersion) ? config.apiVersion : 'v21.0';
+  const safeVersion = /^v\d+\.\d+$/.test(config.apiVersion) ? config.apiVersion : 'v25.0';
   const safePhoneId = encodeURIComponent(config.phoneNumberId);
   const endpoint = `https://graph.facebook.com/${safeVersion}/${safePhoneId}/messages`;
 

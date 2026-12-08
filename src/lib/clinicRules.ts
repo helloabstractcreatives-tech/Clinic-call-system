@@ -306,7 +306,7 @@ export function isWithinCustomerServiceWindow(
   }
   const elapsedMs = refMs - inboundMs;
   const windowMs = 24 * 60 * 60 * 1000;
-  if (elapsedMs > windowMs) {
+  if (elapsedMs >= windowMs) {
     return { isOpen: false, hoursRemaining: 0 };
   }
   const hoursRemaining = Math.max(0, Number(((windowMs - elapsedMs) / (60 * 60 * 1000)).toFixed(1)));

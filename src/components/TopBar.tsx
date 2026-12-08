@@ -1,4 +1,4 @@
-import { Menu, Smartphone } from 'lucide-react';
+import { LogOut, Menu, Smartphone } from 'lucide-react';
 import type { NavSection, SystemRuntimeStatus } from '../types/clinic';
 
 interface TopBarProps {
@@ -6,6 +6,8 @@ interface TopBarProps {
   system: SystemRuntimeStatus;
   onOpenMobileNav: () => void;
   onOpenMacroDroidGuide: () => void;
+  userEmail: string;
+  onSignOut: () => void;
 }
 
 const SECTION_LABELS: Record<NavSection, string> = {
@@ -24,6 +26,8 @@ export function TopBar({
   system,
   onOpenMobileNav,
   onOpenMacroDroidGuide,
+  userEmail,
+  onSignOut,
 }: TopBarProps) {
   const allReady =
     system.whatsappCredentialsConfigured &&
@@ -64,14 +68,25 @@ export function TopBar({
         <span className="font-mono tabular-nums text-zinc-600">{system.currentKolkataTime}</span>
       </div>
 
-      <div className="shrink-0">
+      <div className="shrink-0 flex items-center gap-2">
+        <span className="hidden xl:block max-w-48 truncate text-[11px] text-zinc-500">{userEmail}</span>
         <button
           type="button"
           onClick={onOpenMacroDroidGuide}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-zinc-900 hover:bg-zinc-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-white bg-zinc-900 hover:bg-zinc-800 rounded-md transition-colors whitespace-nowrap cursor-pointer"
         >
           <Smartphone className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>MacroDroid Setup</span>
+        </button>
+        <button
+          type="button"
+          onClick={onSignOut}
+          aria-label="Sign out"
+          title="Sign out"
+          className="inline-flex items-center justify-center gap-1.5 rounded-md border border-zinc-200 px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-950"
+        >
+          <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+          <span className="hidden sm:inline">Sign out</span>
         </button>
       </div>
     </header>
