@@ -139,6 +139,7 @@ function requireClinicAdmin(req: Request, res: Response, next: NextFunction): vo
 }
 
 const store = new ClinicStore();
+const processingCallEventIds = new Set<string>();
 
 function resolveRequestBaseUrl(req: Request): string {
   const proto = req.header('x-forwarded-proto') || req.protocol || 'https';
@@ -468,6 +469,7 @@ async function startServer() {
   // 2. MACRODROID MISSED-CALL ENDPOINT (POST /api/call-events)
   // ---------------------------------------------------------------------------
   app.post('/api/call-events', async (req: RawBodyRequest, res: Response) => {
+    let reservedEventId: string | null = null;
     try {
     const body = (req.body ?? {}) as Record<string, unknown>;
 
@@ -512,7 +514,7 @@ async function startServer() {
     });
 
     // Reject duplicate event submissions
-    if (store.processedCallEventIds.has(eventId)) {
+    if (store.processedCallEventIds.has(eventId) || processingCallEventIds.has(eventId)) {
       res.status(409).json({
         duplicate: true,
         eventId,
@@ -520,6 +522,8 @@ async function startServer() {
       });
       return;
     }
+    processingCallEventIds.add(eventId);
+    reservedEventId = eventId;
 
     const templateDecision = selectMissedCallTemplate(occurredAtIso, store.settings);
     const existingConsent = store.consentRecords.find((c) => c.phoneNumber === normalizedPhone);
@@ -672,6 +676,8 @@ async function startServer() {
       `${normalizedPhone} — ${whatsappStatus.replace(/_/g, ' ')}`
     );
     await store.flush();
+    processingCallEventIds.delete(eventId);
+    reservedEventId = null;
 
     res.status(201).json({
       accepted: true,
@@ -680,6 +686,7 @@ async function startServer() {
       scenario: templateDecision.scenario,
     });
     } catch (error) {
+      if (reservedEventId) processingCallEventIds.delete(reservedEventId);
       console.error('MacroDroid call event failed:', error);
       if (!res.headersSent) res.status(500).json({ error: 'Request could not be processed or persisted.' });
     }
@@ -790,8 +797,9 @@ async function startServer() {
             msg.type === 'text' && msg.text?.body
               ? msg.text.body
               : `[Non-text WhatsApp message: ${msg.type ?? 'unknown'}]`;
-          const tsIso = msg.timestamp
-            ? new Date(Number.parseInt(msg.timestamp, 10) * 1000).toISOString()
+          const messageEpochSeconds = Number.parseInt(msg.timestamp ?? '', 10);
+          const tsIso = Number.isFinite(messageEpochSeconds) && messageEpochSeconds > 0
+            ? new Date(messageEpochSeconds * 1000).toISOString()
             : new Date().toISOString();
 
           try {
@@ -828,6 +836,7 @@ async function startServer() {
   // 4. OFFICIAL TEMPLATE SEND ENDPOINT (REAL META API ONLY, OPT-IN ENFORCED)
   // ---------------------------------------------------------------------------
   app.post('/api/whatsapp/send-template', requireClinicAdmin, requireSameOriginMutation, async (req: Request, res: Response) => {
+    try {
     const body = (req.body ?? {}) as {
       phoneNumber?: string;
       templateType?: 'sunday_closed' | 'weekday_missed';
@@ -917,12 +926,17 @@ async function startServer() {
       message: msgRecord,
       error: sendRes.failureReason,
     });
+    } catch (error) {
+      console.error('WhatsApp template dispatch failed', error);
+      if (!res.headersSent) res.status(500).json({ error: 'Request could not be processed or persisted.' });
+    }
   });
 
   // ---------------------------------------------------------------------------
   // 5. ADMIN ROUTES (ENQUIRIES: pending/contacted/resolved, CONSENT, SETTINGS)
   // ---------------------------------------------------------------------------
   app.patch('/api/enquiries/:id', requireClinicStaff, requireSameOriginMutation, async (req: Request, res: Response) => {
+    try {
     const enquiry = store.enquiries.find((e) => e.id === req.params.id);
     if (!enquiry) {
       res.status(404).json({ error: 'Enquiry not found.' });
@@ -960,9 +974,14 @@ async function startServer() {
     await store.flush();
 
     res.json({ ok: true, enquiry });
+    } catch (error) {
+      console.error('Patient enquiry update failed', error);
+      if (!res.headersSent) res.status(500).json({ error: 'Request could not be processed or persisted.' });
+    }
   });
 
   app.post('/api/consent', requireClinicAdmin, requireSameOriginMutation, async (req: Request, res: Response) => {
+    try {
     const body = (req.body ?? {}) as {
       phoneNumber?: string;
       patientName?: string;
@@ -1037,9 +1056,14 @@ async function startServer() {
     await store.flush();
 
     res.status(200).json({ ok: true, consent: record });
+    } catch (error) {
+      console.error('Consent update failed', error);
+      if (!res.headersSent) res.status(500).json({ error: 'Request could not be processed or persisted.' });
+    }
   });
 
   app.patch('/api/settings', requireClinicAdmin, requireSameOriginMutation, async (req: Request, res: Response) => {
+    try {
     const patch = (req.body ?? {}) as Partial<ClinicSettings>;
 
     if (Array.isArray(patch.schedule) && patch.schedule.length === 7) {
@@ -1115,6 +1139,10 @@ async function startServer() {
     await store.flush();
 
     res.json({ ok: true, settings: store.settings });
+    } catch (error) {
+      console.error('Clinic settings update failed', error);
+      if (!res.headersSent) res.status(500).json({ error: 'Request could not be processed or persisted.' });
+    }
   });
 
   app.use((err: Error, _req: Request, res: Response, next: NextFunction) => {
