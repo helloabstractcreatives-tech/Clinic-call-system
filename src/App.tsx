@@ -75,7 +75,7 @@ export default function App() {
         setCurrentUser(null);
         setAuthLoading(false);
         setLoading(false);
-        void signOut(firebaseAuth);
+        if (firebaseAuth) void signOut(firebaseAuth);
         return;
       }
 
