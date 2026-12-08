@@ -71,6 +71,14 @@ export default function App() {
     }
 
     return onAuthStateChanged(firebaseAuth, (user) => {
+      if (user && !user.emailVerified) {
+        setCurrentUser(null);
+        setAuthLoading(false);
+        setLoading(false);
+        void signOut(firebaseAuth);
+        return;
+      }
+
       setCurrentUser(user);
       setAuthLoading(false);
       setLoading(Boolean(user));
