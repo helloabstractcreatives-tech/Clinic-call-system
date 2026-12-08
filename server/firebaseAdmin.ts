@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   applicationDefault,
+  cert,
   getApps,
   initializeApp,
   type App,
+  type ServiceAccount,
 } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
@@ -18,6 +20,18 @@ export function getFirebaseProjectId(): string | null {
     process.env.GCLOUD_PROJECT;
 
   if (fromEnvironment?.trim()) return fromEnvironment.trim();
+
+  const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (serviceAccountJson) {
+    try {
+      const serviceAccount = JSON.parse(serviceAccountJson) as ServiceAccount;
+      if (typeof serviceAccount.projectId === 'string' && serviceAccount.projectId.trim()) {
+        return serviceAccount.projectId.trim();
+      }
+    } catch (error) {
+      console.error('FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON.');
+    }
+  }
 
   const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
   try {
@@ -42,14 +56,36 @@ export function getFirebaseAdminApp(): App {
   const projectId = getFirebaseProjectId();
   if (!projectId) {
     throw new Error(
-      'Firebase is not configured. Set FIREBASE_PROJECT_ID or provision firebase-applet-config.json.'
+      'Firebase is not configured. Set FIREBASE_PROJECT_ID and provide server credentials.'
     );
+  }
+
+  const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  let credential;
+
+  if (serviceAccountJson) {
+    let serviceAccount: ServiceAccount;
+    try {
+      serviceAccount = JSON.parse(serviceAccountJson) as ServiceAccount;
+    } catch {
+      throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON must contain the full service-account JSON object.');
+    }
+
+    if (!serviceAccount.projectId || !serviceAccount.clientEmail || !serviceAccount.privateKey) {
+      throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is missing project_id, client_email or private_key.');
+    }
+
+    credential = cert(serviceAccount);
+  } else {
+    // Cloud Run provides Application Default Credentials. On other hosts,
+    // configure FIREBASE_SERVICE_ACCOUNT_JSON as a server-side secret.
+    credential = applicationDefault();
   }
 
   adminApp =
     getApps()[0] ??
     initializeApp({
-      credential: applicationDefault(),
+      credential,
       projectId,
     });
 
