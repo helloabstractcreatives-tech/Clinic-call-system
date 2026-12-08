@@ -922,7 +922,7 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // 5. ADMIN ROUTES (ENQUIRIES: pending/contacted/resolved, CONSENT, SETTINGS)
   // ---------------------------------------------------------------------------
-  app.patch('/api/enquiries/:id', requireClinicStaff, requireSameOriginMutation, (req: Request, res: Response) => {
+  app.patch('/api/enquiries/:id', requireClinicStaff, requireSameOriginMutation, async (req: Request, res: Response) => {
     const enquiry = store.enquiries.find((e) => e.id === req.params.id);
     if (!enquiry) {
       res.status(404).json({ error: 'Enquiry not found.' });
@@ -962,7 +962,7 @@ async function startServer() {
     res.json({ ok: true, enquiry });
   });
 
-  app.post('/api/consent', requireClinicAdmin, requireSameOriginMutation, (req: Request, res: Response) => {
+  app.post('/api/consent', requireClinicAdmin, requireSameOriginMutation, async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as {
       phoneNumber?: string;
       patientName?: string;
@@ -1039,7 +1039,7 @@ async function startServer() {
     res.status(200).json({ ok: true, consent: record });
   });
 
-  app.patch('/api/settings', requireClinicAdmin, requireSameOriginMutation, (req: Request, res: Response) => {
+  app.patch('/api/settings', requireClinicAdmin, requireSameOriginMutation, async (req: Request, res: Response) => {
     const patch = (req.body ?? {}) as Partial<ClinicSettings>;
 
     if (Array.isArray(patch.schedule) && patch.schedule.length === 7) {
