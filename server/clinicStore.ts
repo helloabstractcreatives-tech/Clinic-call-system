@@ -23,6 +23,8 @@ import type {
   WhatsAppMessage,
 } from '../src/types/clinic';
 import { getWhatsAppConfig } from './whatsappClient';
+import { getAdminFirestore, getFirebaseProjectId } from './firebaseAdmin';
+import type { DocumentData, DocumentReference, Firestore } from 'firebase-admin/firestore';
 
 interface PersistedClinicState {
   users: StaffUser[];
@@ -41,25 +43,6 @@ interface PersistedClinicState {
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const DATA_FILE = path.join(DATA_DIR, 'clinic-state.json');
-
-function readFirebaseConfigStatus(): { connected: boolean; projectId: string | null } {
-  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  if (!fs.existsSync(configPath)) {
-    return { connected: false, projectId: null };
-  }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
-      projectId?: string;
-    };
-    const projectId = (parsed.projectId ?? '').trim();
-    if (!projectId || projectId === 'remixed-project-id') {
-      return { connected: false, projectId: null };
-    }
-    return { connected: true, projectId };
-  } catch {
-    return { connected: false, projectId: null };
-  }
-}
 
 /**
  * Clean production data store mirroring all 10 Firestore collections.
@@ -81,6 +64,85 @@ export class ClinicStore {
 
   public processedCallEventIds: Set<string>;
   public processedWebhookMessageIds: Set<string>;
+
+  private firestore: Firestore | null = null;
+  private firebaseProjectId: string | null = null;
+  private persistenceQueue: Promise<void> = Promise.resolve();
+  private persistenceError: string | null = null;
+  private readonly persistedFingerprints = new Map<string, string>();
+
+  private getCollectionBindings(): Array<{
+    name: string;
+    get: () => Array<{ id: string }>;
+    set: (rows: Array<{ id: string }>) => void;
+  }> {
+    return [
+      { name: 'users', get: () => this.users, set: (rows) => { this.users = rows as StaffUser[]; } },
+      { name: 'clinicSettings', get: () => [this.settings], set: (rows) => { if (rows[0]) this.settings = rows[0] as ClinicSettings; } },
+      { name: 'devices', get: () => this.devices, set: (rows) => { this.devices = rows as CompanionDevice[]; } },
+      { name: 'calls', get: () => this.calls, set: (rows) => { this.calls = rows as MissedCallRecord[]; } },
+      { name: 'patients', get: () => this.patients, set: (rows) => { this.patients = rows as PatientRecord[]; } },
+      { name: 'consentRecords', get: () => this.consentRecords, set: (rows) => { this.consentRecords = rows as ConsentRecord[]; } },
+      { name: 'conversations', get: () => this.conversations, set: (rows) => { this.conversations = rows as ConversationThread[]; } },
+      { name: 'messages', get: () => this.messages, set: (rows) => { this.messages = rows as WhatsAppMessage[]; } },
+      { name: 'enquiries', get: () => this.enquiries, set: (rows) => { this.enquiries = rows as PatientEnquiry[]; } },
+      { name: 'activityLogs', get: () => this.activityLogs, set: (rows) => { this.activityLogs = rows as ActivityLog[]; } },
+    ];
+  }
+
+  /**
+   * Connects the store to Firestore and loads persisted clinic records before
+   * the HTTP server starts accepting traffic. Production never falls back to
+   * an ephemeral local file.
+   */
+  public async initialize(): Promise<void> {
+    try {
+      this.firebaseProjectId = getFirebaseProjectId();
+      this.firestore = getAdminFirestore();
+
+      for (const binding of this.getCollectionBindings()) {
+        const snapshot = await this.firestore.collection(binding.name).get();
+        if (snapshot.docs.length > 0) {
+          binding.set(snapshot.docs.map((doc) => ({
+            ...doc.data(),
+            id: doc.id,
+          })));
+        }
+
+        for (const doc of snapshot.docs) {
+          this.persistedFingerprints.set(
+            `${binding.name}/${doc.id}`,
+            JSON.stringify(doc.data())
+          );
+        }
+      }
+
+      const metadata = await this.firestore.collection('_system').doc('state').get();
+      if (metadata.exists) {
+        const data = metadata.data() ?? {};
+        if (Array.isArray(data.processedCallEventIds)) {
+          this.processedCallEventIds = new Set(data.processedCallEventIds.filter((id: unknown) => typeof id === 'string'));
+        }
+        if (Array.isArray(data.processedWebhookMessageIds)) {
+          this.processedWebhookMessageIds = new Set(data.processedWebhookMessageIds.filter((id: unknown) => typeof id === 'string'));
+        }
+        this.persistedFingerprints.set('_system/state', JSON.stringify(data));
+      }
+
+      this.saveToDisk();
+      await this.flush();
+    } catch (error) {
+      this.firestore = null;
+      this.firebaseProjectId = null;
+      if (process.env.NODE_ENV === 'production') {
+        throw error;
+      }
+      console.warn(
+        'Firebase Admin is not available in this local preview. Persistent Firestore mode will activate after Firebase is configured.',
+        error
+      );
+    }
+  }
 
   constructor() {
     this.processedCallEventIds = new Set<string>();
@@ -206,7 +268,7 @@ export class ClinicStore {
       },
     ];
 
-    this.loadFromDisk();
+    if (process.env.NODE_ENV !== 'production') this.loadFromDisk();
   }
 
   private loadFromDisk(): void {
@@ -236,7 +298,108 @@ export class ClinicStore {
     }
   }
 
+  private captureSnapshot(): Array<{ name: string; rows: Array<{ id: string; data: DocumentData }> }> {
+    return this.getCollectionBindings().map((binding) => ({
+      name: binding.name,
+      rows: binding.get().map((record) => {
+        const cloned = JSON.parse(JSON.stringify(record)) as Record<string, unknown>;
+        const id = String(cloned.id ?? '');
+        delete cloned.id;
+        return { id, data: cloned as DocumentData };
+      }).filter((row) => Boolean(row.id)),
+    }));
+  }
+
+  private async persistSnapshot(
+    snapshot: Array<{ name: string; rows: Array<{ id: string; data: DocumentData }> }>
+  ): Promise<void> {
+    if (!this.firestore) return;
+
+    type PendingWrite = {
+      path: string;
+      reference: DocumentReference;
+      data?: DocumentData;
+      fingerprint?: string;
+      remove?: boolean;
+    };
+    const operations: PendingWrite[] = [];
+    const currentPaths = new Set<string>();
+
+    for (const collection of snapshot) {
+      for (const row of collection.rows) {
+        const documentPath = `${collection.name}/${row.id}`;
+        currentPaths.add(documentPath);
+        const fingerprint = JSON.stringify(row.data);
+        if (this.persistedFingerprints.get(documentPath) !== fingerprint) {
+          operations.push({
+            path: documentPath,
+            reference: this.firestore.collection(collection.name).doc(row.id),
+            data: row.data,
+            fingerprint,
+          });
+        }
+      }
+
+      const prefix = `${collection.name}/`;
+      for (const existingPath of this.persistedFingerprints.keys()) {
+        if (existingPath.startsWith(prefix) && !currentPaths.has(existingPath)) {
+          operations.push({
+            path: existingPath,
+            reference: this.firestore.doc(existingPath),
+            remove: true,
+          });
+        }
+      }
+    }
+
+    const metadata = {
+      processedCallEventIds: Array.from(this.processedCallEventIds).slice(-2000),
+      processedWebhookMessageIds: Array.from(this.processedWebhookMessageIds).slice(-2000),
+    };
+    const metadataFingerprint = JSON.stringify(metadata);
+    if (this.persistedFingerprints.get('_system/state') !== metadataFingerprint) {
+      operations.push({
+        path: '_system/state',
+        reference: this.firestore.collection('_system').doc('state'),
+        data: metadata,
+        fingerprint: metadataFingerprint,
+      });
+    }
+
+    for (let offset = 0; offset < operations.length; offset += 400) {
+      const chunk = operations.slice(offset, offset + 400);
+      const batch = this.firestore.batch();
+      for (const operation of chunk) {
+        if (operation.remove) batch.delete(operation.reference);
+        else batch.set(operation.reference, operation.data ?? {});
+      }
+      await batch.commit();
+
+      for (const operation of chunk) {
+        if (operation.remove) this.persistedFingerprints.delete(operation.path);
+        else this.persistedFingerprints.set(operation.path, operation.fingerprint ?? '');
+      }
+    }
+
+    this.persistenceError = null;
+  }
+
   public saveToDisk(): void {
+    if (!this.firestore) {
+      if (process.env.NODE_ENV !== 'production') this.saveLocalSnapshot();
+      return;
+    }
+
+    const snapshot = this.captureSnapshot();
+    this.persistenceQueue = this.persistenceQueue
+      .then(() => this.persistSnapshot(snapshot))
+      .catch((error) => {
+        this.persistenceError = error instanceof Error ? error.message : 'Unknown Firestore write error';
+        console.error('Firestore persistence failed:', error);
+      });
+  }
+
+  private saveLocalSnapshot(): void {
     try {
       fs.mkdirSync(DATA_DIR, { recursive: true });
       const snapshot: PersistedClinicState = {
@@ -255,7 +418,17 @@ export class ClinicStore {
       };
       fs.writeFileSync(DATA_FILE, JSON.stringify(snapshot, null, 2), 'utf8');
     } catch {
-      // Non-fatal in read-only filesystem environments
+      // Local preview persistence is best-effort only. Production uses Firestore.
+    }
+  }
+
+  public async flush(): Promise<void> {
+    await this.persistenceQueue;
+    if (process.env.NODE_ENV === 'production' && !this.firestore) {
+      throw new Error('Firestore is not connected; refusing to report a successful data write.');
+    }
+    if (this.persistenceError) {
+      throw new Error(`Firestore persistence failed: ${this.persistenceError}`);
     }
   }
 
@@ -281,7 +454,7 @@ export class ClinicStore {
 
   public getDashboardState(requestBaseUrl?: string): DashboardStatePayload {
     const waConfig = getWhatsAppConfig();
-    const fbStatus = readFirebaseConfigStatus();
+    const fbStatus = { connected: Boolean(this.firestore && !this.persistenceError), projectId: this.firebaseProjectId };
     const macrodroidSecretConfigured = Boolean((process.env.MACRODROID_DEVICE_SECRET ?? '').trim());
     const nowKolkata = getKolkataTimeInfo(new Date());
 
