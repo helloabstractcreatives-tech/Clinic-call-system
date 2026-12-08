@@ -1,0 +1,203 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Security Primitives
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-.]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isVerifiedUser() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'shahulshaik41953@gmail.com';
+    }
+
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function isClinicAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(userDocPath(request.auth.uid)) &&
+        get(userDocPath(request.auth.uid)).data.active == true &&
+        get(userDocPath(request.auth.uid)).data.role == 'admin'
+      );
+    }
+
+    function isClinicStaff() {
+      return isClinicAdmin() || (
+        isVerifiedUser() &&
+        exists(userDocPath(request.auth.uid)) &&
+        get(userDocPath(request.auth.uid)).data.active == true &&
+        get(userDocPath(request.auth.uid)).data.role in ['admin', 'staff']
+      );
+    }
+
+    function isValidE164(phone) {
+      return phone is string && phone.size() >= 11 && phone.size() <= 20 && phone.matches('^\\+[0-9]{10,15}$');
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidStaffUser(data) {
+      return data.keys().hasAll(['email', 'displayName', 'role', 'active', 'createdAt']) &&
+        data.keys().hasOnly(['email', 'displayName', 'role', 'active', 'createdAt']) &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.role in ['admin', 'staff'] &&
+        data.active is bool &&
+        data.createdAt is string && data.createdAt.size() <= 40;
+    }
+
+    function isValidClinicSettings(data) {
+      return data.keys().hasAll(['clinicName', 'location', 'timezone', 'duplicateSuppressionMinutes', 'updatedAt', 'updatedBy']) &&
+        data.clinicName is string && data.clinicName.size() >= 1 && data.clinicName.size() <= 120 &&
+        data.location is string && data.location.size() >= 1 && data.location.size() <= 160 &&
+        data.timezone == 'Asia/Kolkata' &&
+        data.duplicateSuppressionMinutes is number &&
+        data.duplicateSuppressionMinutes >= 5 && data.duplicateSuppressionMinutes <= 1440 &&
+        data.updatedAt is string && data.updatedAt.size() <= 40 &&
+        data.updatedBy is string && data.updatedBy.size() <= 120;
+    }
+
+    function isValidConsentRecord(data) {
+      return data.keys().hasAll(['phoneNumber', 'patientName', 'status', 'source', 'recordedBy']) &&
+        data.keys().hasOnly(['phoneNumber', 'patientName', 'status', 'source', 'documentedAt', 'optedOutAt', 'recordedBy', 'notes']) &&
+        isValidE164(data.phoneNumber) &&
+        data.patientName is string && data.patientName.size() >= 1 && data.patientName.size() <= 120 &&
+        data.status in ['opted_in', 'opted_out', 'no_consent'] &&
+        data.source in ['front_desk_registration', 'clinic_intake_form', 'patient_whatsapp_initiation', 'none_recorded', 'whatsapp_stop_keyword'] &&
+        data.recordedBy is string && data.recordedBy.size() >= 1 && data.recordedBy.size() <= 120 &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500));
+    }
+
+    function isValidPatientEnquiry(data) {
+      return data.keys().hasAll(['callerPhone', 'callerName', 'conversationId', 'purpose', 'preferredDoctor', 'receivedAtIso', 'followUpStatus', 'autoAckSent', 'updatedAtIso']) &&
+        data.keys().hasOnly(['callerPhone', 'callerName', 'conversationId', 'callId', 'purpose', 'preferredDoctor', 'receivedAtIso', 'receivedWeekday', 'followUpStatus', 'autoAckSent', 'staffNotes', 'updatedAtIso']) &&
+        isValidE164(data.callerPhone) &&
+        data.callerName is string && data.callerName.size() >= 1 && data.callerName.size() <= 120 &&
+        isValidId(data.conversationId) &&
+        data.purpose is string && data.purpose.size() >= 1 && data.purpose.size() <= 2000 &&
+        data.preferredDoctor is string && data.preferredDoctor.size() <= 120 &&
+        data.receivedAtIso is string && data.receivedAtIso.size() <= 40 &&
+        data.followUpStatus in ['pending', 'contacted', 'resolved'] &&
+        data.autoAckSent is bool &&
+        (!('staffNotes' in data) || (data.staffNotes is string && data.staffNotes.size() <= 1000)) &&
+        data.updatedAtIso is string && data.updatedAtIso.size() <= 40;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules (Strict Role-Based Access Control)
+    // -------------------------------------------------------------------------
+
+    // 1. Authorised Staff Users (PII isolated; prevents self-assigned roles)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerifiedUser() && (request.auth.uid == userId || isClinicAdmin());
+      allow list: if isClinicAdmin();
+      allow create: if isValidId(userId) && isClinicAdmin() && isValidStaffUser(incoming());
+      allow update: if isValidId(userId) && isClinicAdmin() && isValidStaffUser(incoming()) &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(userId) && isClinicAdmin() && request.auth.uid != userId;
+    }
+
+    // 2. Clinic Settings (Admin-only writes; staff read)
+    match /clinicSettings/{settingsId} {
+      allow get: if isValidId(settingsId) && isClinicStaff();
+      allow list: if isClinicStaff();
+      allow create, update: if isValidId(settingsId) && isClinicAdmin() && isValidClinicSettings(incoming());
+      allow delete: if false;
+    }
+
+    // 3. MacroDroid Clinic Devices (Server writes via Admin SDK; staff read)
+    match /devices/{deviceId} {
+      allow get: if isValidId(deviceId) && isClinicStaff();
+      allow list: if isClinicStaff();
+      allow write: if false;
+    }
+
+    // 4. Missed Calls (Server writes via Admin SDK; staff read)
+    match /calls/{callId} {
+      allow get: if isValidId(callId) && isClinicStaff();
+      allow list: if isClinicStaff();
+      allow write: if false;
+    }
+
+    // 5. Patients Directory (Server writes via Admin SDK; staff read)
+    match /patients/{patientId} {
+      allow get: if isValidId(patientId) && isClinicStaff();
+      allow list: if isClinicStaff();
+      allow write: if false;
+    }
+
+    // 6. Consent Records (Documented opt-in/opt-out managed by clinic staff)
+    match /consentRecords/{consentId} {
+      allow get: if isValidId(consentId) && isClinicStaff();
+      allow list: if isClinicStaff();
+      allow create: if isValidId(consentId) && isClinicStaff() && isValidConsentRecord(incoming());
+      allow update: if isValidId(consentId) && isClinicStaff() && isValidConsentRecord(incoming()) &&
+        incoming().phoneNumber == existing().phoneNumber &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['patientName', 'status', 'source', 'documentedAt', 'optedOutAt', 'recordedBy', 'notes']);
+      allow delete: if false;
+    }
+
+    // 7. WhatsApp Conversations (Server writes via Admin SDK; staff read)
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isClinicStaff();
+      allow list: if isClinicStaff();
+      allow write: if false;
+    }
+
+    // 8. WhatsApp Messages (Server writes via Admin SDK; staff read)
+    match /messages/{messageId} {
+      allow get: if isValidId(messageId) && isClinicStaff();
+      allow list: if isClinicStaff();
+      allow write: if false;
+    }
+
+    // 9. Patient Enquiries (Staff can update follow-up status: pending -> contacted -> resolved)
+    match /enquiries/{enquiryId} {
+      allow get: if isValidId(enquiryId) && isClinicStaff();
+      allow list: if isClinicStaff();
+      allow create: if false;
+      allow update: if isValidId(enquiryId) && isClinicStaff() && isValidPatientEnquiry(incoming()) && (
+        isClinicAdmin() ||
+        (
+          existing().followUpStatus != 'resolved' &&
+          incoming().callerPhone == existing().callerPhone &&
+          incoming().conversationId == existing().conversationId &&
+          incoming().purpose == existing().purpose &&
+          incoming().receivedAtIso == existing().receivedAtIso &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['followUpStatus', 'preferredDoctor', 'staffNotes', 'updatedAtIso'])
+        )
+      );
+      allow delete: if false;
+    }
+
+    // 10. Activity Logs (Immutable audit trail; server writes only)
+    match /activityLogs/{logId} {
+      allow get: if isValidId(logId) && isClinicAdmin();
+      allow list: if isClinicAdmin();
+      allow write: if false;
+    }
+  }
+}

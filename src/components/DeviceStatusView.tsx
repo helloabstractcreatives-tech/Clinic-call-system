@@ -1,192 +1,231 @@
 import { useState } from 'react';
-import { Copy, Check } from 'lucide-react';
+import { Check, Copy } from 'lucide-react';
 import { formatKolkataTimestamp } from '../lib/formatters';
-import type { CompanionDevice } from '../types/clinic';
+import type { CompanionDevice, SystemRuntimeStatus } from '../types/clinic';
 
 interface DeviceStatusViewProps {
   devices: CompanionDevice[];
-  onGenerateDeviceToken: (
-    deviceId: string
-  ) => Promise<{ bearerTokenOneTimeDisplay: string; warning: string } | null>;
+  system: SystemRuntimeStatus;
 }
 
-const SAMPLE_PAYLOAD = `{
-  "eventId": "evt_20261129_001",
-  "deviceId": "dev_kurnool_desk_01",
-  "callerPhone": "+919848012345",
-  "occurredAtIso": "2026-11-29T05:45:00.000Z",
-  "callState": "MISSED",
-  "ringDurationSeconds": 18
+const MACRODROID_JSON_TEMPLATE = `{
+  "callerPhone": "{call_number}",
+  "callTimestamp": "{year}-{month_digit}-{dayofmonth}T{hour}:{minute}:{second}+05:30",
+  "callStatus": "MISSED",
+  "deviceId": "clinic-kurnool-phone-01"
 }`;
 
-export function DeviceStatusView({ devices, onGenerateDeviceToken }: DeviceStatusViewProps) {
-  const [issuingId, setIssuingId] = useState<string | null>(null);
-  const [issuedToken, setIssuedToken] = useState<{ token: string; warning: string } | null>(null);
-  const [copied, setCopied] = useState(false);
+export function DeviceStatusView({ devices, system }: DeviceStatusViewProps) {
+  const [copiedKey, setCopiedKey] = useState<'url' | 'json' | 'header' | null>(null);
 
-  async function handleIssueToken(deviceId: string) {
-    setIssuingId(deviceId);
-    try {
-      const result = await onGenerateDeviceToken(deviceId);
-      if (result) {
-        setIssuedToken({
-          token: result.bearerTokenOneTimeDisplay,
-          warning: result.warning,
-        });
-      }
-    } finally {
-      setIssuingId(null);
-    }
-  }
+  const callEventsUrl = `${system.publicBaseUrl}${system.callEventsPath}`;
 
-  async function handleCopyToken() {
-    if (!issuedToken) return;
+  async function copyText(text: string, key: 'url' | 'json' | 'header') {
     try {
-      await navigator.clipboard.writeText(issuedToken.token);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2000);
     } catch {
-      // Fallback ignored in headless browsers without clipboard permissions
+      // Clipboard may be unavailable in restricted contexts
     }
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-8">
       <div className="pb-4 border-b border-zinc-200">
         <h2 className="text-xl font-semibold text-zinc-950">
-          Android Companion Device Status &amp; API Contract
+          MacroDroid Setup &amp; Clinic Android Phone Status
         </h2>
         <p className="text-xs text-zinc-500 mt-1">
-          The existing clinic Android handset keeps its regular mobile SIM and default dialer. Call detection requires a separate native Kotlin companion app verified directly on the physical phone.
+          No custom Android app, Kotlin build, or Android Studio is required. Use MacroDroid directly on the clinic&apos;s existing Android phone while keeping the regular mobile SIM and default dialer unchanged.
         </p>
       </div>
 
-      {/* Honest Feasibility & Hardware Status Notice */}
-      <section className="border border-zinc-200 rounded-lg bg-zinc-50 p-6 space-y-2">
-        <h3 className="text-sm font-semibold text-zinc-950">
-          Hardware Verification Status: Not Yet Tested on Clinic Handset
-        </h3>
-        <p className="text-xs text-zinc-600 leading-relaxed max-w-4xl">
-          This web dashboard does <strong className="font-semibold text-zinc-900">not</strong> perform browser-based phone call detection. Android restricts caller-number access under <span className="font-mono text-zinc-800">READ_CALL_LOG</span> and Google Play Sensitive Permissions policy. Before production rollout, build and install the separate native Kotlin companion app (for internal clinic device distribution outside Play Store, or via approved enterprise MDM / <span className="font-mono text-zinc-800">CallScreeningService</span> / <span className="font-mono text-zinc-800">TelecomManager</span> testing) and verify unanswered incoming call detection without changing the default dialer.
-        </p>
+      {/* Live Endpoint & Authentication Summary */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="border border-zinc-200 rounded-lg bg-white p-6 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-zinc-950">
+              1. MacroDroid POST Endpoint
+            </h3>
+            <button
+              type="button"
+              onClick={() => copyText(callEventsUrl, 'url')}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-700 hover:text-zinc-950 cursor-pointer"
+            >
+              {copiedKey === 'url' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>{copiedKey === 'url' ? 'Copied' : 'Copy URL'}</span>
+            </button>
+          </div>
+          <p className="font-mono text-xs bg-zinc-50 border border-zinc-200 rounded-md p-3 text-zinc-900 break-all">
+            POST {callEventsUrl}
+          </p>
+
+          <div className="space-y-2 pt-2 border-t border-zinc-200">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-zinc-900">Required Custom HTTP Headers</p>
+              <button
+                type="button"
+                onClick={() => copyText('X-Tanvi-Device-Secret', 'header')}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-700 hover:text-zinc-950 cursor-pointer"
+              >
+                {copiedKey === 'header' ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>{copiedKey === 'header' ? 'Copied' : 'Copy Header Name'}</span>
+              </button>
+            </div>
+            <div className="font-mono text-xs bg-zinc-50 border border-zinc-200 rounded-md p-3 space-y-1 text-zinc-800">
+              <p>Content-Type: application/json</p>
+              <p>X-Tanvi-Device-Secret: &lt;value of server MACRODROID_DEVICE_SECRET&gt;</p>
+            </div>
+            <p className="text-xs text-zinc-600">
+              Server secret status:{' '}
+              <strong
+                className={`font-medium ${
+                  system.macrodroidSecretConfigured ? 'text-emerald-700' : 'text-amber-700'
+                }`}
+              >
+                {system.macrodroidSecretConfigured
+                  ? 'MACRODROID_DEVICE_SECRET is configured on the server'
+                  : 'MACRODROID_DEVICE_SECRET not set yet — add it in Cloud Run / AI Studio Secrets'}
+              </strong>
+            </p>
+          </div>
+        </div>
+
+        <div className="border border-zinc-200 rounded-lg bg-white p-6 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-zinc-950">
+              2. MacroDroid JSON Request Body
+            </h3>
+            <button
+              type="button"
+              onClick={() => copyText(MACRODROID_JSON_TEMPLATE, 'json')}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-700 hover:text-zinc-950 cursor-pointer"
+            >
+              {copiedKey === 'json' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>{copiedKey === 'json' ? 'Copied' : 'Copy JSON'}</span>
+            </button>
+          </div>
+          <pre className="p-3.5 rounded-md bg-zinc-50 border border-zinc-200 text-xs font-mono text-zinc-800 whitespace-pre-wrap break-all leading-relaxed">
+            {MACRODROID_JSON_TEMPLATE}
+          </pre>
+          <p className="text-xs text-zinc-500 leading-relaxed">
+            MacroDroid automatically substitutes <span className="font-mono text-zinc-800">{'{call_number}'}</span> and the Asia/Kolkata date/time fields at the moment an incoming call is missed. Duplicate events within the same minute or cooldown window are automatically rejected.
+          </p>
+        </div>
+      </section>
+
+      {/* Step-by-step MacroDroid Instructions */}
+      <section className="border border-zinc-200 rounded-lg bg-white p-6 space-y-5">
+        <div>
+          <h3 className="text-sm font-semibold text-zinc-950">
+            Step-by-Step Clinic Phone Configuration (MacroDroid)
+          </h3>
+          <p className="text-xs text-zinc-500 mt-1">
+            Follow these steps once on the clinic&apos;s existing Android phone. Full printable guide is also saved in <span className="font-mono">docs/MACRODROID_SETUP.md</span>.
+          </p>
+        </div>
+
+        <ol className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-5 text-xs text-zinc-700 leading-relaxed">
+          <li className="space-y-1">
+            <p className="font-semibold text-zinc-950">01. Install MacroDroid</p>
+            <p>
+              Install <strong>MacroDroid - Device Automation</strong> from Google Play on the clinic&apos;s existing Android handset. Keep the regular Phone app and clinic SIM untouched.
+            </p>
+          </li>
+
+          <li className="space-y-1">
+            <p className="font-semibold text-zinc-950">02. Add Missed Call Trigger</p>
+            <p>
+              Tap <strong>Add Macro</strong>, name it <strong>Tanvi Missed Call Forwarder</strong>, tap <strong>Triggers (+)</strong> &rarr; <strong>Call/SMS</strong> &rarr; <strong>Call Missed</strong> &rarr; select <strong>Any Number</strong> (so every missed patient call is captured).
+            </p>
+          </li>
+
+          <li className="space-y-1">
+            <p className="font-semibold text-zinc-950">03. Add HTTP Request Action</p>
+            <p>
+              Tap <strong>Actions (+)</strong> &rarr; <strong>Web Interactions</strong> &rarr; <strong>HTTP Request</strong>. Choose Method <strong>POST</strong> and paste the live endpoint URL shown above.
+            </p>
+          </li>
+
+          <li className="space-y-1">
+            <p className="font-semibold text-zinc-950">04. Set Headers &amp; JSON Body</p>
+            <p>
+              Open the <strong>Header params</strong> tab and add <span className="font-mono">X-Tanvi-Device-Secret</span> with your exact server secret. Open <strong>Content Body</strong>, set Content Type to <span className="font-mono">application/json</span>, and paste the JSON block above.
+            </p>
+          </li>
+
+          <li className="space-y-1">
+            <p className="font-semibold text-zinc-950">05. Grant Call &amp; Battery Permissions</p>
+            <p>
+              Allow Phone and Call Log permissions when prompted. Then open Android <strong>Settings &rarr; Apps &rarr; MacroDroid &rarr; Battery</strong> and set it to <strong>Unrestricted</strong> (disable Battery Optimization).
+            </p>
+          </li>
+
+          <li className="space-y-1">
+            <p className="font-semibold text-zinc-950">06. Keep Background Running &amp; Verify</p>
+            <p>
+              Enable MacroDroid&apos;s persistent notification and manufacturer Autostart (Samsung: <em>Never Sleeping Apps</em>; Xiaomi/OnePlus/Vivo: <em>Autostart / Allow Background Activity</em>). Call the clinic phone from a test mobile, let it ring unanswered, and confirm it appears under <strong>Missed Calls</strong>.
+            </p>
+          </li>
+        </ol>
       </section>
 
       {/* Registered Devices Table */}
       <section className="border border-zinc-200 rounded-lg bg-white overflow-hidden">
         <div className="px-6 py-4 border-b border-zinc-200">
-          <h3 className="text-sm font-semibold text-zinc-950">Authorised Clinic Handsets</h3>
+          <h3 className="text-sm font-semibold text-zinc-950">Clinic Handset Activity</h3>
         </div>
         <div className="divide-y divide-zinc-200">
           {devices.map((device) => (
             <div
               key={device.id}
-              className="p-6 flex flex-col lg:flex-row lg:items-start justify-between gap-6"
+              className="p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
             >
-              <div className="space-y-2 max-w-2xl">
+              <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center gap-x-2 text-sm">
                   <span className="font-semibold text-zinc-950">{device.deviceName}</span>
                   <span className="text-zinc-300" aria-hidden="true">·</span>
                   <span className="font-mono text-xs text-zinc-500">{device.id}</span>
                 </div>
-                <p className="text-xs text-zinc-600 leading-relaxed">{device.notes}</p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 pt-2 text-xs text-zinc-600">
-                  <p>
+                <p className="text-xs text-zinc-600">{device.notes}</p>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 text-xs text-zinc-600">
+                  <span>
                     Status:{' '}
-                    <span className="font-medium text-amber-700">
-                      {device.verificationState === 'verified_live'
-                        ? 'Verified on Physical Handset'
-                        : device.verificationState === 'registered_test_only'
-                          ? 'Token Issued — Physical Test Pending'
-                          : 'Unverified — Setup Pending'}
-                    </span>
-                  </p>
-                  <p>
-                    SIM Configuration: <span className="text-zinc-900">{device.simLabel}</span>
-                  </p>
-                  <p>
-                    Token Hint:{' '}
-                    <span className="font-mono text-zinc-900">{device.tokenHint}</span>
-                  </p>
-                  <p>
-                    Last Heartbeat:{' '}
-                    <span className="font-mono tabular-nums text-zinc-900">
-                      {device.lastHeartbeatAt
-                        ? formatKolkataTimestamp(device.lastHeartbeatAt)
-                        : 'Never connected'}
-                    </span>
-                  </p>
+                    <strong
+                      className={`font-medium ${
+                        device.verificationState === 'active'
+                          ? 'text-emerald-700'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      {device.verificationState === 'active'
+                        ? 'Active — Verified Live Events Received'
+                        : 'Awaiting First MacroDroid Event'}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Events Received:{' '}
+                    <strong className="font-mono tabular-nums text-zinc-900">
+                      {device.eventsSubmittedCount}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Last Event:{' '}
+                    <strong className="font-mono tabular-nums text-zinc-900">
+                      {device.lastEventAt ? formatKolkataTimestamp(device.lastEventAt) : 'None yet'}
+                    </strong>
+                  </span>
                 </div>
-              </div>
-
-              <div className="shrink-0">
-                <button
-                  type="button"
-                  disabled={issuingId === device.id}
-                  onClick={() => handleIssueToken(device.id)}
-                  className="px-4 py-2 text-xs font-medium text-white bg-zinc-900 hover:bg-zinc-800 rounded-md disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                >
-                  {issuingId === device.id ? 'Generating...' : 'Generate Test Device Token'}
-                </button>
               </div>
             </div>
           ))}
-        </div>
-
-        {issuedToken && (
-          <div className="px-6 py-4 border-t border-zinc-200 bg-zinc-50 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-semibold text-zinc-900">
-                One-Time Device Bearer Token (Test Mode)
-              </p>
-              <button
-                type="button"
-                onClick={handleCopyToken}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-700 hover:text-zinc-950 cursor-pointer"
-              >
-                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                <span>{copied ? 'Copied' : 'Copy Token'}</span>
-              </button>
-            </div>
-            <p className="font-mono text-xs bg-white border border-zinc-200 rounded p-2.5 text-zinc-900 break-all">
-              {issuedToken.token}
-            </p>
-            <p className="text-[11px] text-amber-700">{issuedToken.warning}</p>
-          </div>
-        )}
-      </section>
-
-      {/* Companion API Contract Preview */}
-      <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="border border-zinc-200 rounded-lg bg-white p-6 space-y-3">
-          <h3 className="text-sm font-semibold text-zinc-950">
-            Endpoint: POST /api/call-events
-          </h3>
-          <p className="text-xs text-zinc-600 leading-relaxed">
-            The Kotlin companion app submits unanswered incoming call events over HTTPS with either a device Bearer token (<span className="font-mono">Authorization: Bearer &lt;token&gt;</span>) or an HMAC-SHA256 signature (<span className="font-mono">X-Tanvi-Signature</span> + <span className="font-mono">X-Tanvi-Timestamp</span>).
-          </p>
-          <pre className="p-4 rounded-md bg-zinc-50 border border-zinc-200 text-xs font-mono text-zinc-800 overflow-x-auto leading-relaxed">
-            {SAMPLE_PAYLOAD}
-          </pre>
-        </div>
-
-        <div className="border border-zinc-200 rounded-lg bg-white p-6 space-y-3">
-          <h3 className="text-sm font-semibold text-zinc-950">
-            Android Policy &amp; Architecture Guardrails
-          </h3>
-          <ul className="space-y-2.5 text-xs text-zinc-600 leading-relaxed list-disc pl-4">
-            <li>
-              <strong className="text-zinc-900">No default dialer replacement:</strong> Keep the manufacturer Phone app and clinic SIM untouched for normal incoming and outgoing calls.
-            </li>
-            <li>
-              <strong className="text-zinc-900">Restricted permissions honesty:</strong> Accessing incoming caller numbers via <span className="font-mono">READ_CALL_LOG</span> or <span className="font-mono">READ_PHONE_STATE</span> is restricted on Google Play. Use direct internal clinic APK installation (sideloaded/MDM on the single clinic handset) rather than bypassing Play Store review.
-            </li>
-            <li>
-              <strong className="text-zinc-900">Idempotency &amp; offline queue:</strong> Generate a unique <span className="font-mono">eventId</span> per missed call on the handset and retry via Android <span className="font-mono">WorkManager</span>; the backend safely deduplicates replayed IDs.
-            </li>
-            <li>
-              Full specification available in <span className="font-mono text-zinc-900">docs/ANDROID_COMPANION_API.md</span>.
-            </li>
-          </ul>
         </div>
       </section>
     </div>

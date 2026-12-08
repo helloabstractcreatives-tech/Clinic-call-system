@@ -6,18 +6,20 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { createServer as createViteServer } from 'vite';
 import {
   OPT_OUT_CONFIRMATION_MESSAGE,
+  buildMacroDroidEventId,
   checkWhatsAppEligibility,
   detectPreferredDoctor,
   getKolkataTimeInfo,
   isOptOutMessage,
   isWithinCustomerServiceWindow,
   normalizeIndianPhone,
+  parseMacroDroidTimestamp,
   selectAcknowledgementMessage,
   selectMissedCallTemplate,
   verifyHmacSignature,
+  verifySharedSecret,
 } from './src/lib/clinicRules';
 import type {
-  CallEventInput,
   ClinicSettings,
   ConsentSource,
   ConsentStatus,
@@ -26,7 +28,7 @@ import type {
   PatientEnquiry,
   WhatsAppMessage,
 } from './src/types/clinic';
-import { ClinicDemoStore } from './server/demoStore';
+import { ClinicStore } from './server/clinicStore';
 import {
   getWhatsAppConfig,
   sendWhatsAppSessionText,
@@ -39,279 +41,97 @@ interface RawBodyRequest extends Request {
   rawBody?: Buffer;
 }
 
-const store = new ClinicDemoStore();
+const store = new ClinicStore();
 
-// Timing-safe string comparison helper
-function timingSafeEqualString(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+function resolveRequestBaseUrl(req: Request): string {
+  const proto = req.header('x-forwarded-proto') || req.protocol || 'https';
+  const host = req.header('x-forwarded-host') || req.header('host') || 'localhost:3000';
+  return `${proto}://${host}`;
 }
 
 /**
- * Authenticates incoming Android companion requests to POST /api/call-events.
- * Supports either:
- *  1. `Authorization: Bearer <device_token>` matched against authorized device tokens, OR
- *  2. `X-Tanvi-Signature: sha256=<hmac>` + `X-Tanvi-Timestamp` signed with ANDROID_DEVICE_HMAC_SECRET.
+ * Verifies same-origin header on dashboard mutation routes to prevent cross-site requests.
  */
-function authenticateAndroidDevice(req: RawBodyRequest, deviceId: string): { ok: boolean; reason?: string } {
-  const authHeader = req.header('authorization') ?? '';
-  const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
-  const hmacSecret = (process.env.ANDROID_DEVICE_HMAC_SECRET ?? '').trim();
-  const signatureHeader = req.header('x-tanvi-signature');
-  const timestampHeader = req.header('x-tanvi-timestamp');
-
-  // Method 1: HMAC-SHA256 signed request with 5-minute replay protection
-  if (signatureHeader && hmacSecret && req.rawBody) {
-    if (timestampHeader) {
-      const ts = Number.parseInt(timestampHeader, 10);
-      const nowSec = Math.floor(Date.now() / 1000);
-      if (Number.isNaN(ts) || Math.abs(nowSec - ts) > 300) {
-        return { ok: false, reason: 'Request timestamp outside 5-minute replay window.' };
+function requireSameOriginMutation(req: Request, res: Response, next: NextFunction): void {
+  const origin = req.header('origin');
+  const host = req.header('x-forwarded-host') || req.header('host');
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost !== host) {
+        res.status(403).json({ error: 'Cross-origin mutation rejected.' });
+        return;
       }
+    } catch {
+      res.status(403).json({ error: 'Invalid Origin header.' });
+      return;
     }
-    const payloadToVerify = timestampHeader
-      ? `${timestampHeader}.${req.rawBody.toString('utf8')}`
-      : req.rawBody;
-    const valid = verifyHmacSignature(payloadToVerify, signatureHeader, hmacSecret);
-    if (valid) return { ok: true };
-    return { ok: false, reason: 'Invalid X-Tanvi-Signature HMAC digest.' };
   }
-
-  // Method 2: Device-bound Bearer token
-  if (bearerMatch) {
-    const providedToken = bearerMatch[1].trim();
-    const expectedToken = store.deviceTokens.get(deviceId);
-    if (expectedToken && timingSafeEqualString(providedToken, expectedToken)) {
-      return { ok: true };
-    }
-    return { ok: false, reason: 'Unauthorized device token for supplied deviceId.' };
-  }
-
-  return {
-    ok: false,
-    reason:
-      'Missing Android device credentials. Supply Authorization: Bearer <token> or X-Tanvi-Signature.',
-  };
+  next();
 }
 
 /**
- * Core missed-call processing pipeline shared by POST /api/call-events and Test-Mode simulator.
+ * Authenticates MacroDroid POST /api/call-events requests using a custom HTTP header
+ * (`X-Tanvi-Device-Secret`) verified in constant time against server secret
+ * `process.env.MACRODROID_DEVICE_SECRET`, plus optional deviceId allowlist.
  */
-async function processMissedCallEvent(
-  input: CallEventInput,
-  options: { isDemoSimulation: boolean; actorLabel: string }
-): Promise<{
-  status: number;
-  body: Record<string, unknown>;
-}> {
-  if (!input.eventId || typeof input.eventId !== 'string' || input.eventId.length > 128) {
-    return { status: 400, body: { error: 'Valid eventId string (max 128 chars) is required.' } };
-  }
-  if (!input.deviceId || typeof input.deviceId !== 'string' || input.deviceId.length > 128) {
-    return { status: 400, body: { error: 'Valid deviceId string (max 128 chars) is required.' } };
-  }
-
-  // Idempotency guard against duplicate eventId submissions
-  if (store.processedCallEventIds.has(input.eventId)) {
-    const existing = store.calls.find((c) => c.eventId === input.eventId);
+function authenticateMacroDroidRequest(
+  req: Request,
+  deviceId: string
+): { ok: boolean; status?: number; error?: string } {
+  const expectedSecret = (process.env.MACRODROID_DEVICE_SECRET ?? '').trim();
+  if (!expectedSecret) {
     return {
-      status: 200,
-      body: {
-        duplicateEventId: true,
-        idempotentReplay: true,
-        call: existing ?? null,
-      },
+      ok: false,
+      status: 503,
+      error:
+        'Server MACRODROID_DEVICE_SECRET is not configured. Add it in server Secrets before enabling MacroDroid.',
     };
   }
 
-  const normalizedPhone = normalizeIndianPhone(input.callerPhone ?? '');
-  if (!normalizedPhone) {
+  const providedSecret =
+    req.header('x-tanvi-device-secret') ?? req.header('x-device-secret') ?? '';
+
+  if (!verifySharedSecret(providedSecret, expectedSecret)) {
     return {
-      status: 400,
-      body: { error: 'Invalid callerPhone. Provide an Indian 10-digit or E.164 mobile number.' },
+      ok: false,
+      status: 401,
+      error: 'Unauthorized MacroDroid request: invalid or missing X-Tanvi-Device-Secret header.',
     };
   }
 
-  const occurredAtDate = new Date(input.occurredAtIso || new Date().toISOString());
-  if (Number.isNaN(occurredAtDate.getTime())) {
-    return { status: 400, body: { error: 'Invalid occurredAtIso timestamp.' } };
-  }
-  const occurredAtIso = occurredAtDate.toISOString();
-
-  const templateDecision = selectMissedCallTemplate(occurredAtIso, store.settings);
-  const existingConsent = store.consentRecords.find((c) => c.phoneNumber === normalizedPhone);
-  const eligibility = checkWhatsAppEligibility({
-    phoneNumber: normalizedPhone,
-    occurredAtIso,
-    consent: existingConsent,
-    recentCalls: store.calls,
-    duplicateSuppressionMinutes: store.settings.duplicateSuppressionMinutes,
-  });
-
-  const callerName =
-    input.callerName?.trim() ||
-    existingConsent?.patientName ||
-    store.patients.find((p) => p.phoneNumber === normalizedPhone)?.displayName ||
-    `Caller ${normalizedPhone.slice(-4)}`;
-
-  let whatsappStatus: MissedCallRecord['whatsappStatus'] = 'blocked_no_opt_in';
-  let whatsappMessageId: string | null = null;
-  let callStatus: MissedCallRecord['callStatus'] = 'missed_unanswered';
-
-  if (eligibility.eligible) {
-    const sendResult = await sendWhatsAppTemplate({
-      toPhoneE164: normalizedPhone,
-      templateName: templateDecision.templateName,
-      previewBody: templateDecision.body,
-    });
-
-    whatsappStatus = sendResult.ok
-      ? sendResult.deliveryStatus === 'sent_test_mode'
-        ? 'sent_test_mode'
-        : 'delivered'
-      : 'failed';
-
-    // Ensure conversation thread exists
-    let conversation = store.conversations.find((c) => c.phoneNumber === normalizedPhone);
-    if (!conversation) {
-      conversation = {
-        id: `conv_${crypto.randomBytes(5).toString('hex')}`,
-        phoneNumber: normalizedPhone,
-        patientName: callerName,
-        lastMessageAtIso: occurredAtIso,
-        lastInboundAtIso: null,
-        lastMessagePreview: templateDecision.body.split('\n')[0] ?? 'Missed call follow-up sent',
-        autoAckSentForLatestCycle: false,
-        unreadCount: 0,
-        scenario: templateDecision.scenario,
-        consentStatus: existingConsent?.status ?? 'opted_in',
-        isDemoRecord: options.isDemoSimulation,
+  const allowedDevicesRaw = (process.env.MACRODROID_AUTHORIZED_DEVICE_IDS ?? '').trim();
+  if (allowedDevicesRaw) {
+    const allowedSet = new Set(
+      allowedDevicesRaw
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean)
+    );
+    if (!allowedSet.has(deviceId)) {
+      return {
+        ok: false,
+        status: 403,
+        error: `Device "${deviceId}" is not in MACRODROID_AUTHORIZED_DEVICE_IDS.`,
       };
-      store.conversations.unshift(conversation);
-    } else {
-      conversation.lastMessageAtIso = occurredAtIso;
-      conversation.lastMessagePreview =
-        templateDecision.body.split('\n')[0] ?? 'Missed call follow-up sent';
-      conversation.scenario = templateDecision.scenario;
-      // Reset acknowledgement latch for this fresh missed-call follow-up cycle
-      conversation.autoAckSentForLatestCycle = false;
-    }
-
-    const msgId = `msg_${crypto.randomBytes(5).toString('hex')}`;
-    whatsappMessageId = msgId;
-
-    const newMsg: WhatsAppMessage = {
-      id: msgId,
-      wamid: sendResult.wamid,
-      conversationId: conversation.id,
-      phoneNumber: normalizedPhone,
-      direction: 'outbound',
-      kind:
-        templateDecision.scenario === 'sunday_closed'
-          ? 'template_sunday_closed'
-          : 'template_weekday_missed',
-      templateName: templateDecision.templateName,
-      body: templateDecision.body,
-      timestampIso: new Date().toISOString(),
-      deliveryStatus: sendResult.deliveryStatus,
-      failureReason: sendResult.failureReason,
-      retryCount: sendResult.retryCount,
-      mode: sendResult.mode,
-      isDemoRecord: options.isDemoSimulation,
-    };
-    store.messages.unshift(newMsg);
-  } else {
-    if (eligibility.reason === 'suppressed_duplicate') {
-      whatsappStatus = 'suppressed_duplicate';
-      callStatus = 'duplicate_suppressed';
-    } else if (eligibility.reason === 'blocked_opted_out') {
-      whatsappStatus = 'blocked_opted_out';
-    } else {
-      whatsappStatus = 'blocked_no_opt_in';
     }
   }
 
-  // Upsert patient directory record
-  const existingPatient = store.patients.find((p) => p.phoneNumber === normalizedPhone);
-  if (existingPatient) {
-    existingPatient.totalMissedCalls += 1;
-    existingPatient.lastContactAt = occurredAtIso;
-  } else {
-    store.patients.unshift({
-      id: `pat_${crypto.randomBytes(5).toString('hex')}`,
-      phoneNumber: normalizedPhone,
-      displayName: callerName,
-      preferredDoctor: null,
-      totalMissedCalls: 1,
-      lastContactAt: occurredAtIso,
-      isDemoRecord: options.isDemoSimulation,
-    });
-  }
-
-  // Record missed call
-  const callRecord: MissedCallRecord = {
-    id: `call_${crypto.randomBytes(5).toString('hex')}`,
-    eventId: input.eventId,
-    deviceId: input.deviceId,
-    callerPhone: normalizedPhone,
-    callerName,
-    timestampIso: occurredAtIso,
-    weekday: templateDecision.weekday,
-    isSunday: templateDecision.isSunday,
-    callStatus,
-    whatsappStatus,
-    whatsappMessageId,
-    enquiryId: null,
-    enquiryStatus: 'no_reply_yet',
-    scenario: templateDecision.scenario,
-    complianceNote: eligibility.complianceNote,
-    isDemoRecord: options.isDemoSimulation,
-  };
-
-  store.processedCallEventIds.add(input.eventId);
-  store.calls.unshift(callRecord);
-
-  // Update companion device stats if non-simulated heartbeat
-  const matchedDevice = store.devices.find((d) => d.id === input.deviceId);
-  if (matchedDevice && !options.isDemoSimulation) {
-    matchedDevice.lastHeartbeatAt = new Date().toISOString();
-    matchedDevice.eventsSubmittedCount += 1;
-  }
-
-  store.addActivity(
-    options.actorLabel,
-    `Missed call processed (${templateDecision.weekday})`,
-    'call_event',
-    `${normalizedPhone} — ${whatsappStatus.replace(/_/g, ' ')} (${eligibility.complianceNote})`,
-    options.isDemoSimulation
-  );
-
-  return {
-    status: 201,
-    body: {
-      accepted: true,
-      call: callRecord,
-      eligibility,
-      templateScenario: templateDecision.scenario,
-    },
-  };
+  return { ok: true };
 }
 
 /**
- * Processes an inbound patient WhatsApp reply (from Meta webhook or test simulator):
- * - Idempotent on WhatsApp message ID (wamid)
- * - Detects STOP/opt-out keywords immediately
- * - Saves conversation + enquiry record
- * - Sends at most ONE automatic acknowledgement inside the 24-hour customer service window
+ * Processes an authentic inbound patient WhatsApp reply from the verified Meta webhook:
+ * - Idempotent on Meta WhatsApp message ID (`wamid`)
+ * - Handles STOP / opt-out keywords immediately
+ * - Saves conversation + patient enquiry (`pending`)
+ * - Sends at most ONE real automatic acknowledgement inside Meta's 24-hour service window
  */
 async function processInboundWhatsAppMessage(params: {
   wamid: string;
   fromPhoneRaw: string;
   textBody: string;
   timestampIso: string;
-  isDemoSimulation: boolean;
 }): Promise<{
   idempotentReplay: boolean;
   optedOut: boolean;
@@ -331,7 +151,7 @@ async function processInboundWhatsAppMessage(params: {
   let consent = store.consentRecords.find((c) => c.phoneNumber === normalizedPhone);
   let conversation = store.conversations.find((c) => c.phoneNumber === normalizedPhone);
   const callerName =
-    consent?.patientName ?? conversation?.patientName ?? `Patient ${normalizedPhone.slice(-4)}`;
+    consent?.patientName ?? conversation?.patientName ?? `Caller ${normalizedPhone.slice(-4)}`;
 
   if (!conversation) {
     conversation = {
@@ -345,7 +165,6 @@ async function processInboundWhatsAppMessage(params: {
       unreadCount: 1,
       scenario: timeInfo.isSunday ? 'sunday_closed' : 'weekday_missed',
       consentStatus: consent?.status ?? 'opted_in',
-      isDemoRecord: params.isDemoSimulation,
     };
     store.conversations.unshift(conversation);
   } else {
@@ -369,8 +188,6 @@ async function processInboundWhatsAppMessage(params: {
     deliveryStatus: 'received',
     failureReason: null,
     retryCount: 0,
-    mode: getWhatsAppConfig().mode,
-    isDemoRecord: params.isDemoSimulation,
   };
   store.messages.unshift(inboundMsg);
 
@@ -380,7 +197,7 @@ async function processInboundWhatsAppMessage(params: {
       consent.status = 'opted_out';
       consent.source = 'whatsapp_stop_keyword';
       consent.optedOutAt = timestampIso;
-      consent.notes = `Patient replied "${cleanText}" via WhatsApp. Automated messages halted.`;
+      consent.notes = `Patient replied "${cleanText}" via WhatsApp. Automated messages stopped.`;
     } else {
       consent = {
         id: `consent_${crypto.randomBytes(5).toString('hex')}`,
@@ -390,9 +207,8 @@ async function processInboundWhatsAppMessage(params: {
         source: 'whatsapp_stop_keyword',
         documentedAt: null,
         optedOutAt: timestampIso,
-        recordedBy: 'WhatsApp Webhook',
-        notes: `Patient replied "${cleanText}" via WhatsApp. Automated messages halted.`,
-        isDemoRecord: params.isDemoSimulation,
+        recordedBy: 'Meta WhatsApp Webhook',
+        notes: `Patient replied "${cleanText}" via WhatsApp. Automated messages stopped.`,
       };
       store.consentRecords.unshift(consent);
     }
@@ -402,9 +218,10 @@ async function processInboundWhatsAppMessage(params: {
       toPhoneE164: normalizedPhone,
       body: OPT_OUT_CONFIRMATION_MESSAGE,
     });
+
     store.messages.unshift({
       id: `msg_${crypto.randomBytes(5).toString('hex')}`,
-      wamid: confirmRes.wamid,
+      wamid: confirmRes.wamid || `failed_${crypto.randomBytes(6).toString('hex')}`,
       conversationId: conversation.id,
       phoneNumber: normalizedPhone,
       direction: 'outbound',
@@ -415,22 +232,19 @@ async function processInboundWhatsAppMessage(params: {
       deliveryStatus: confirmRes.deliveryStatus,
       failureReason: confirmRes.failureReason,
       retryCount: confirmRes.retryCount,
-      mode: confirmRes.mode,
-      isDemoRecord: params.isDemoSimulation,
     });
 
     store.addActivity(
-      'WhatsApp Webhook',
+      'Meta WhatsApp Webhook',
       'Patient opted out via STOP keyword',
       'consent',
-      `${normalizedPhone} marked opted_out; future automated templates blocked.`,
-      params.isDemoSimulation
+      `${normalizedPhone} marked opted_out; future automated templates blocked.`
     );
 
     return { idempotentReplay: false, optedOut: true, autoAckSent: false, enquiry: null };
   }
 
-  // Patient initiated/replied on WhatsApp -> document opt-in if not already opted out
+  // Patient initiated or replied via WhatsApp -> document opt-in if no record exists
   if (!consent) {
     consent = {
       id: `consent_${crypto.randomBytes(5).toString('hex')}`,
@@ -440,15 +254,14 @@ async function processInboundWhatsAppMessage(params: {
       source: 'patient_whatsapp_initiation',
       documentedAt: timestampIso,
       optedOutAt: null,
-      recordedBy: 'WhatsApp Webhook',
-      notes: 'Patient replied directly via WhatsApp Business messaging.',
-      isDemoRecord: params.isDemoSimulation,
+      recordedBy: 'Meta WhatsApp Webhook',
+      notes: 'Patient messaged clinic WhatsApp Business number directly.',
     };
     store.consentRecords.unshift(consent);
     conversation.consentStatus = 'opted_in';
   }
 
-  // Create or link patient enquiry
+  // Save structured patient enquiry (default status: pending)
   const latestCall = store.calls.find((c) => c.callerPhone === normalizedPhone);
   const preferredDoctor = detectPreferredDoctor(cleanText);
   const enquiry: PatientEnquiry = {
@@ -461,22 +274,21 @@ async function processInboundWhatsAppMessage(params: {
     preferredDoctor,
     receivedAtIso: timestampIso,
     receivedWeekday: timeInfo.weekday,
-    followUpStatus: 'open',
+    followUpStatus: 'pending',
     autoAckSent: false,
     staffNotes: timeInfo.isSunday
       ? 'Sunday enquiry — review and contact patient on Monday.'
-      : 'Received via WhatsApp — pending front desk review.',
+      : '',
     updatedAtIso: timestampIso,
-    isDemoRecord: params.isDemoSimulation,
   };
   store.enquiries.unshift(enquiry);
 
   if (latestCall) {
     latestCall.enquiryId = enquiry.id;
-    latestCall.enquiryStatus = 'open';
+    latestCall.enquiryStatus = 'pending';
   }
 
-  // Send AT MOST ONE automatic acknowledgement inside the 24-hour customer service window
+  // Send AT MOST ONE real automatic acknowledgement inside Meta's 24-hour customer service window
   let autoAckSent = false;
   const windowCheck = isWithinCustomerServiceWindow(conversation.lastInboundAtIso, timestampIso);
   if (!conversation.autoAckSentForLatestCycle && windowCheck.isOpen) {
@@ -488,7 +300,7 @@ async function processInboundWhatsAppMessage(params: {
 
     store.messages.unshift({
       id: `msg_${crypto.randomBytes(5).toString('hex')}`,
-      wamid: ackResult.wamid,
+      wamid: ackResult.wamid || `failed_${crypto.randomBytes(6).toString('hex')}`,
       conversationId: conversation.id,
       phoneNumber: normalizedPhone,
       direction: 'outbound',
@@ -499,21 +311,20 @@ async function processInboundWhatsAppMessage(params: {
       deliveryStatus: ackResult.deliveryStatus,
       failureReason: ackResult.failureReason,
       retryCount: ackResult.retryCount,
-      mode: ackResult.mode,
-      isDemoRecord: params.isDemoSimulation,
     });
 
-    conversation.autoAckSentForLatestCycle = true;
-    enquiry.autoAckSent = true;
-    autoAckSent = true;
+    if (ackResult.ok) {
+      conversation.autoAckSentForLatestCycle = true;
+      enquiry.autoAckSent = true;
+      autoAckSent = true;
+    }
   }
 
   store.addActivity(
-    'WhatsApp Webhook',
+    'Meta WhatsApp Webhook',
     'Patient enquiry captured',
     'enquiry',
-    `${normalizedPhone} (${timeInfo.weekday}) — ${autoAckSent ? '1 auto-acknowledgement sent' : 'saved without duplicate acknowledgement'}`,
-    params.isDemoSimulation
+    `${normalizedPhone} (${timeInfo.weekday}) — ${autoAckSent ? '1 automatic acknowledgement sent via Meta Cloud API' : 'saved (acknowledgement not re-sent)'}`
   );
 
   return { idempotentReplay: false, optedOut: false, autoAckSent, enquiry };
@@ -523,7 +334,7 @@ async function startServer() {
   const app = express();
   const PORT = Number.parseInt(process.env.PORT ?? '3000', 10);
 
-  // Capture raw request bytes for cryptographic HMAC-SHA256 webhook & Android verification
+  // Capture raw bytes for Meta X-Hub-Signature-256 verification
   app.use(
     express.json({
       limit: '256kb',
@@ -533,7 +344,6 @@ async function startServer() {
     })
   );
 
-  // Basic security headers (iframe-compatible)
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -543,92 +353,281 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // 1. HEALTH & DASHBOARD STATE
   // ---------------------------------------------------------------------------
-  app.get('/api/health', (_req, res) => {
-    const waConfig = getWhatsAppConfig();
-    const kolkata = getKolkataTimeInfo(new Date());
+  app.get('/api/health', (req, res) => {
+    const state = store.getDashboardState(resolveRequestBaseUrl(req));
     res.json({
       status: 'ok',
       service: 'tanvi-call-assistant',
-      timezone: 'Asia/Kolkata',
-      kolkataTime: kolkata.formattedDateTime,
-      whatsappMode: waConfig.mode,
-      firebaseConnected: false,
-      androidDeviceVerifiedOnHandset: false,
+      timezone: state.system.timezone,
+      kolkataTime: state.system.currentKolkataTime,
+      whatsappCredentialsConfigured: state.system.whatsappCredentialsConfigured,
+      whatsappWebhookConfigured: state.system.whatsappWebhookConfigured,
+      macrodroidSecretConfigured: state.system.macrodroidSecretConfigured,
+      firebaseConnected: state.system.firebaseConnected,
+      missingSecrets: state.system.missingSecrets,
     });
   });
 
-  app.get('/api/dashboard/state', (_req, res) => {
-    res.json(store.getDashboardState());
+  app.get('/api/dashboard/state', (req, res) => {
+    res.json(store.getDashboardState(resolveRequestBaseUrl(req)));
   });
 
   // ---------------------------------------------------------------------------
-  // 2. ANDROID COMPANION CALL-EVENT ENDPOINT
+  // 2. MACRODROID MISSED-CALL ENDPOINT (POST /api/call-events)
   // ---------------------------------------------------------------------------
   app.post('/api/call-events', async (req: RawBodyRequest, res: Response) => {
-    const body = (req.body ?? {}) as Partial<CallEventInput>;
-    const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+    const body = (req.body ?? {}) as Record<string, unknown>;
 
-    if (!deviceId) {
-      res.status(400).json({ error: 'deviceId is required.' });
+    const deviceId = String(body.deviceId ?? body.device_id ?? '').trim();
+    if (!deviceId || deviceId.length > 128 || !/^[a-zA-Z0-9_\-.]+$/.test(deviceId)) {
+      res.status(400).json({ error: 'Valid deviceId (letters, digits, _, -, .) is required.' });
       return;
     }
 
-    const authCheck = authenticateAndroidDevice(req, deviceId);
+    const authCheck = authenticateMacroDroidRequest(req, deviceId);
     if (!authCheck.ok) {
-      res.status(401).json({ error: authCheck.reason ?? 'Unauthorized Android device.' });
+      res.status(authCheck.status ?? 401).json({ error: authCheck.error });
       return;
     }
 
-    const result = await processMissedCallEvent(
-      {
-        eventId: String(body.eventId ?? ''),
-        deviceId,
-        callerPhone: String(body.callerPhone ?? ''),
-        callerName: typeof body.callerName === 'string' ? body.callerName : undefined,
-        occurredAtIso: String(body.occurredAtIso ?? new Date().toISOString()),
-        callState: body.callState,
-        ringDurationSeconds: body.ringDurationSeconds,
-      },
-      { isDemoSimulation: false, actorLabel: `Android Device (${deviceId})` }
+    const callStatusRaw = String(body.callStatus ?? body.call_status ?? '').trim().toUpperCase();
+    if (callStatusRaw !== 'MISSED') {
+      res.status(400).json({ error: 'Only callStatus "MISSED" is accepted by /api/call-events.' });
+      return;
+    }
+
+    const rawPhone = String(body.callerPhone ?? body.caller_number ?? body.phone ?? '').trim();
+    const normalizedPhone = normalizeIndianPhone(rawPhone);
+    if (!normalizedPhone) {
+      res.status(400).json({
+        error: 'Invalid or withheld callerPhone. Provide a valid 10-digit Indian or E.164 mobile number.',
+      });
+      return;
+    }
+
+    const rawTimestamp = (body.callTimestamp ?? body.occurredAtIso ?? body.timestamp) as
+      | string
+      | number
+      | undefined;
+    const occurredAtIso = parseMacroDroidTimestamp(rawTimestamp) ?? new Date().toISOString();
+
+    const eventId = buildMacroDroidEventId({
+      explicitEventId: typeof body.eventId === 'string' ? body.eventId : undefined,
+      deviceId,
+      callerPhoneE164: normalizedPhone,
+      occurredAtIso,
+    });
+
+    // Reject duplicate event submissions
+    if (store.processedCallEventIds.has(eventId)) {
+      res.status(409).json({
+        duplicate: true,
+        eventId,
+        error: 'Duplicate call event rejected.',
+      });
+      return;
+    }
+
+    const templateDecision = selectMissedCallTemplate(occurredAtIso, store.settings);
+    const existingConsent = store.consentRecords.find((c) => c.phoneNumber === normalizedPhone);
+    const eligibility = checkWhatsAppEligibility({
+      phoneNumber: normalizedPhone,
+      occurredAtIso,
+      consent: existingConsent,
+      recentCalls: store.calls,
+      duplicateSuppressionMinutes: store.settings.duplicateSuppressionMinutes,
+    });
+
+    const callerName =
+      (typeof body.callerName === 'string' && body.callerName.trim()) ||
+      existingConsent?.patientName ||
+      store.patients.find((p) => p.phoneNumber === normalizedPhone)?.displayName ||
+      `Caller ${normalizedPhone.slice(-4)}`;
+
+    let whatsappStatus: MissedCallRecord['whatsappStatus'] = 'blocked_no_opt_in';
+    let whatsappMessageId: string | null = null;
+    let callStatus: MissedCallRecord['callStatus'] = 'missed_unanswered';
+    let complianceNote = eligibility.complianceNote;
+
+    if (eligibility.eligible) {
+      const sendResult = await sendWhatsAppTemplate({
+        toPhoneE164: normalizedPhone,
+        templateName: templateDecision.templateName,
+      });
+
+      if (sendResult.notConfigured) {
+        whatsappStatus = 'not_configured';
+        complianceNote = sendResult.failureReason ?? 'Meta WhatsApp Cloud API not configured.';
+      } else {
+        whatsappStatus = sendResult.ok ? 'sent' : 'failed';
+        if (!sendResult.ok && sendResult.failureReason) {
+          complianceNote = sendResult.failureReason;
+        }
+      }
+
+      let conversation = store.conversations.find((c) => c.phoneNumber === normalizedPhone);
+      if (!conversation) {
+        conversation = {
+          id: `conv_${crypto.randomBytes(5).toString('hex')}`,
+          phoneNumber: normalizedPhone,
+          patientName: callerName,
+          lastMessageAtIso: occurredAtIso,
+          lastInboundAtIso: null,
+          lastMessagePreview: templateDecision.body.split('\n')[0] ?? 'Missed call template',
+          autoAckSentForLatestCycle: false,
+          unreadCount: 0,
+          scenario: templateDecision.scenario,
+          consentStatus: existingConsent?.status ?? 'opted_in',
+        };
+        store.conversations.unshift(conversation);
+      } else {
+        conversation.lastMessageAtIso = occurredAtIso;
+        conversation.scenario = templateDecision.scenario;
+        conversation.autoAckSentForLatestCycle = false;
+      }
+
+      const msgId = `msg_${crypto.randomBytes(5).toString('hex')}`;
+      whatsappMessageId = msgId;
+
+      store.messages.unshift({
+        id: msgId,
+        wamid: sendResult.wamid || `failed_${crypto.randomBytes(6).toString('hex')}`,
+        conversationId: conversation.id,
+        phoneNumber: normalizedPhone,
+        direction: 'outbound',
+        kind:
+          templateDecision.scenario === 'sunday_closed'
+            ? 'template_sunday_closed'
+            : 'template_weekday_missed',
+        templateName: templateDecision.templateName,
+        body: templateDecision.body,
+        timestampIso: new Date().toISOString(),
+        deliveryStatus: sendResult.deliveryStatus,
+        failureReason: sendResult.failureReason,
+        retryCount: sendResult.retryCount,
+      });
+    } else if (eligibility.reason === 'suppressed_duplicate') {
+      whatsappStatus = 'suppressed_duplicate';
+      callStatus = 'duplicate_suppressed';
+    } else if (eligibility.reason === 'blocked_opted_out') {
+      whatsappStatus = 'blocked_opted_out';
+    } else {
+      whatsappStatus = 'blocked_no_opt_in';
+    }
+
+    // Upsert patient record
+    const existingPatient = store.patients.find((p) => p.phoneNumber === normalizedPhone);
+    if (existingPatient) {
+      existingPatient.totalMissedCalls += 1;
+      existingPatient.lastContactAt = occurredAtIso;
+    } else {
+      store.patients.unshift({
+        id: `pat_${crypto.randomBytes(5).toString('hex')}`,
+        phoneNumber: normalizedPhone,
+        displayName: callerName,
+        preferredDoctor: null,
+        totalMissedCalls: 1,
+        lastContactAt: occurredAtIso,
+      });
+    }
+
+    const callRecord: MissedCallRecord = {
+      id: `call_${crypto.randomBytes(5).toString('hex')}`,
+      eventId,
+      deviceId,
+      callerPhone: normalizedPhone,
+      callerName,
+      timestampIso: occurredAtIso,
+      weekday: templateDecision.weekday,
+      isSunday: templateDecision.isSunday,
+      callStatus,
+      whatsappStatus,
+      whatsappMessageId,
+      enquiryId: null,
+      enquiryStatus: 'no_reply_yet',
+      scenario: templateDecision.scenario,
+      complianceNote,
+    };
+
+    store.processedCallEventIds.add(eventId);
+    store.calls.unshift(callRecord);
+
+    // Update or register MacroDroid device record
+    let device = store.devices.find((d) => d.id === deviceId);
+    if (!device) {
+      device = {
+        id: deviceId,
+        deviceName: `Clinic Android Phone (${deviceId})`,
+        automationTool: 'MacroDroid',
+        simLabel: 'Existing Clinic Mobile SIM',
+        verificationState: 'active',
+        lastEventAt: new Date().toISOString(),
+        eventsSubmittedCount: 1,
+        notes: 'Verified live MacroDroid HTTP Request event received.',
+      };
+      store.devices.unshift(device);
+    } else {
+      device.verificationState = 'active';
+      device.lastEventAt = new Date().toISOString();
+      device.eventsSubmittedCount += 1;
+    }
+
+    store.addActivity(
+      `MacroDroid (${deviceId})`,
+      `Missed call processed (${templateDecision.weekday})`,
+      'call_event',
+      `${normalizedPhone} — ${whatsappStatus.replace(/_/g, ' ')}`
     );
 
-    res.status(result.status).json(result.body);
+    res.status(201).json({
+      accepted: true,
+      eventId,
+      call: callRecord,
+      scenario: templateDecision.scenario,
+    });
   });
 
   // ---------------------------------------------------------------------------
   // 3. OFFICIAL META WHATSAPP WEBHOOK (VERIFICATION + EVENTS)
   // ---------------------------------------------------------------------------
   app.get('/api/webhooks/whatsapp', (req: Request, res: Response) => {
+    const waConfig = getWhatsAppConfig();
+    if (!waConfig.webhookVerifyToken) {
+      res.status(503).json({
+        error: 'WHATSAPP_WEBHOOK_VERIFY_TOKEN is not configured on the server.',
+      });
+      return;
+    }
+
     const mode = String(req.query['hub.mode'] ?? '');
     const token = String(req.query['hub.verify_token'] ?? '');
     const challenge = String(req.query['hub.challenge'] ?? '');
-    const waConfig = getWhatsAppConfig();
 
-    if (
-      mode === 'subscribe' &&
-      token.length > 0 &&
-      timingSafeEqualString(token, waConfig.webhookVerifyToken)
-    ) {
+    if (mode === 'subscribe' && verifySharedSecret(token, waConfig.webhookVerifyToken)) {
       res.status(200).type('text/plain').send(challenge);
       return;
     }
 
-    res.status(403).json({ error: 'Webhook verification failed.' });
+    res.status(403).json({ error: 'Meta webhook verification token mismatch.' });
   });
 
   app.post('/api/webhooks/whatsapp', async (req: RawBodyRequest, res: Response) => {
     const waConfig = getWhatsAppConfig();
-    const signatureHeader = req.header('x-hub-signature-256');
+    if (!waConfig.appSecret) {
+      res.status(503).json({
+        error: 'WHATSAPP_APP_SECRET is not configured on the server for signature validation.',
+      });
+      return;
+    }
 
-    // Always validate X-Hub-Signature-256 when WHATSAPP_APP_SECRET is configured
-    if (waConfig.appSecret) {
-      const valid = verifyHmacSignature(req.rawBody ?? Buffer.alloc(0), signatureHeader, waConfig.appSecret);
-      if (!valid) {
-        res.status(401).json({ error: 'Invalid X-Hub-Signature-256 webhook signature.' });
-        return;
-      }
-    } else if (waConfig.mode === 'live') {
-      res.status(500).json({ error: 'WHATSAPP_APP_SECRET is required in live mode.' });
+    const signatureHeader = req.header('x-hub-signature-256');
+    const valid = verifyHmacSignature(
+      req.rawBody ?? Buffer.alloc(0),
+      signatureHeader,
+      waConfig.appSecret
+    );
+    if (!valid) {
+      res.status(401).json({ error: 'Invalid X-Hub-Signature-256 webhook signature.' });
       return;
     }
 
@@ -669,7 +668,6 @@ async function startServer() {
         const value = change.value;
         if (!value) continue;
 
-        // Handle delivery status updates (sent, delivered, read, failed)
         for (const st of value.statuses ?? []) {
           if (!st.id || !st.status) continue;
           const targetMsg = store.messages.find((m) => m.wamid === st.id);
@@ -680,14 +678,13 @@ async function startServer() {
               targetMsg.failureReason = `${err.title ?? 'Delivery failed'} (${err.code ?? 'unknown'})`;
             }
             const linkedCall = store.calls.find((c) => c.whatsappMessageId === targetMsg.id);
-            if (linkedCall && (st.status === 'delivered' || st.status === 'read' || st.status === 'failed')) {
+            if (linkedCall) {
               linkedCall.whatsappStatus = st.status;
             }
             processedStatuses += 1;
           }
         }
 
-        // Handle incoming patient messages
         for (const msg of value.messages ?? []) {
           if (!msg.id || !msg.from) continue;
           const textBody =
@@ -703,11 +700,14 @@ async function startServer() {
             fromPhoneRaw: msg.from,
             textBody,
             timestampIso: tsIso,
-            isDemoSimulation: waConfig.mode === 'test',
           });
           processedMessages += 1;
         }
       }
+    }
+
+    if (processedStatuses > 0) {
+      store.saveToDisk();
     }
 
     res.status(200).json({
@@ -718,9 +718,9 @@ async function startServer() {
   });
 
   // ---------------------------------------------------------------------------
-  // 4. OFFICIAL TEMPLATE SEND ENDPOINT (COMPLIANCE-GUARDED)
+  // 4. OFFICIAL TEMPLATE SEND ENDPOINT (REAL META API ONLY, OPT-IN ENFORCED)
   // ---------------------------------------------------------------------------
-  app.post('/api/whatsapp/send-template', async (req: Request, res: Response) => {
+  app.post('/api/whatsapp/send-template', requireSameOriginMutation, async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as {
       phoneNumber?: string;
       templateType?: 'sunday_closed' | 'weekday_missed';
@@ -754,8 +754,15 @@ async function startServer() {
     const sendRes = await sendWhatsAppTemplate({
       toPhoneE164: normalizedPhone,
       templateName,
-      previewBody: messageBody,
     });
+
+    if (sendRes.notConfigured) {
+      res.status(503).json({
+        ok: false,
+        error: sendRes.failureReason,
+      });
+      return;
+    }
 
     let conversation = store.conversations.find((c) => c.phoneNumber === normalizedPhone);
     if (!conversation) {
@@ -770,14 +777,13 @@ async function startServer() {
         unreadCount: 0,
         scenario: isSundayTemplate ? 'sunday_closed' : 'weekday_missed',
         consentStatus: consent.status,
-        isDemoRecord: sendRes.mode === 'test',
       };
       store.conversations.unshift(conversation);
     }
 
     const msgRecord: WhatsAppMessage = {
       id: `msg_${crypto.randomBytes(5).toString('hex')}`,
-      wamid: sendRes.wamid,
+      wamid: sendRes.wamid || `failed_${crypto.randomBytes(6).toString('hex')}`,
       conversationId: conversation.id,
       phoneNumber: normalizedPhone,
       direction: 'outbound',
@@ -788,137 +794,27 @@ async function startServer() {
       deliveryStatus: sendRes.deliveryStatus,
       failureReason: sendRes.failureReason,
       retryCount: sendRes.retryCount,
-      mode: sendRes.mode,
-      isDemoRecord: sendRes.mode === 'test',
     };
     store.messages.unshift(msgRecord);
 
     store.addActivity(
       'Clinic Admin',
-      `Approved template dispatched (${sendRes.mode} mode)`,
+      'Approved template dispatched via Meta Cloud API',
       'whatsapp',
-      `${templateName} -> ${normalizedPhone} (${sendRes.deliveryStatus})`,
-      sendRes.mode === 'test'
+      `${templateName} -> ${normalizedPhone} (${sendRes.deliveryStatus})`
     );
 
     res.status(sendRes.ok ? 200 : 502).json({
       ok: sendRes.ok,
       message: msgRecord,
-      mode: sendRes.mode,
+      error: sendRes.failureReason,
     });
   });
 
   // ---------------------------------------------------------------------------
-  // 5. CLEARLY LABELLED TEST-MODE WORKFLOW HARNESS (FOR DASHBOARD VERIFICATION)
+  // 5. ADMIN ROUTES (ENQUIRIES: pending/contacted/resolved, CONSENT, SETTINGS)
   // ---------------------------------------------------------------------------
-  app.post('/api/test/simulate-call', async (req: Request, res: Response) => {
-    const body = (req.body ?? {}) as {
-      callerPhone?: string;
-      callerName?: string;
-      scenarioOverride?: 'sunday_ist' | 'weekday_ist' | 'now_ist';
-      ensureOptIn?: boolean;
-    };
-
-    const normalizedPhone = normalizeIndianPhone(String(body.callerPhone ?? ''));
-    if (!normalizedPhone) {
-      res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number (e.g. 9848012345).' });
-      return;
-    }
-
-    // Optional test toggle to register or clear consent before testing compliance gate
-    if (typeof body.ensureOptIn === 'boolean') {
-      const existingConsent = store.consentRecords.find((c) => c.phoneNumber === normalizedPhone);
-      if (body.ensureOptIn) {
-        if (existingConsent) {
-          existingConsent.status = 'opted_in';
-          existingConsent.source = 'front_desk_registration';
-          existingConsent.documentedAt = new Date().toISOString();
-          existingConsent.optedOutAt = null;
-        } else {
-          store.consentRecords.unshift({
-            id: `consent_${crypto.randomBytes(5).toString('hex')}`,
-            phoneNumber: normalizedPhone,
-            patientName: body.callerName?.trim() || `Demo Caller ${normalizedPhone.slice(-4)}`,
-            status: 'opted_in',
-            source: 'front_desk_registration',
-            documentedAt: new Date().toISOString(),
-            optedOutAt: null,
-            recordedBy: 'Test Simulator (Demo)',
-            notes: 'Demo opt-in created during test simulation.',
-            isDemoRecord: true,
-          });
-        }
-      } else if (existingConsent && existingConsent.status === 'opted_in') {
-        existingConsent.status = 'no_consent';
-        existingConsent.source = 'none_recorded';
-        existingConsent.documentedAt = null;
-      }
-    }
-
-    // Choose deterministic Sunday IST or Weekday IST timestamp when requested
-    let occurredAtIso = new Date().toISOString();
-    if (body.scenarioOverride === 'sunday_ist') {
-      // Next/recent Sunday 11:15 AM IST (05:45 UTC)
-      occurredAtIso = '2026-11-29T05:45:00.000Z';
-    } else if (body.scenarioOverride === 'weekday_ist') {
-      // Monday 11:15 AM IST (05:45 UTC)
-      occurredAtIso = '2026-11-30T05:45:00.000Z';
-    }
-
-    const result = await processMissedCallEvent(
-      {
-        eventId: `test_evt_${crypto.randomBytes(6).toString('hex')}`,
-        deviceId: 'dev_kurnool_desk_01',
-        callerPhone: normalizedPhone,
-        callerName: body.callerName?.trim()
-          ? `${body.callerName.trim()} (Demo)`
-          : undefined,
-        occurredAtIso,
-        callState: 'MISSED',
-      },
-      { isDemoSimulation: true, actorLabel: 'Test Simulator (Demo Mode)' }
-    );
-
-    res.status(result.status).json(result.body);
-  });
-
-  app.post('/api/test/simulate-reply', async (req: Request, res: Response) => {
-    const body = (req.body ?? {}) as {
-      phoneNumber?: string;
-      messageText?: string;
-      scenarioOverride?: 'sunday_ist' | 'weekday_ist' | 'now_ist';
-    };
-
-    const normalizedPhone = normalizeIndianPhone(String(body.phoneNumber ?? ''));
-    const messageText = String(body.messageText ?? '').trim();
-
-    if (!normalizedPhone || !messageText) {
-      res.status(400).json({ error: 'Both phoneNumber and messageText are required.' });
-      return;
-    }
-
-    let timestampIso = new Date().toISOString();
-    if (body.scenarioOverride === 'sunday_ist') {
-      timestampIso = '2026-11-29T06:00:00.000Z';
-    } else if (body.scenarioOverride === 'weekday_ist') {
-      timestampIso = '2026-11-30T06:00:00.000Z';
-    }
-
-    const outcome = await processInboundWhatsAppMessage({
-      wamid: `wamid.TEST.IN.${crypto.randomBytes(6).toString('hex')}`,
-      fromPhoneRaw: normalizedPhone,
-      textBody: messageText,
-      timestampIso,
-      isDemoSimulation: true,
-    });
-
-    res.status(200).json({ ok: true, ...outcome });
-  });
-
-  // ---------------------------------------------------------------------------
-  // 6. ADMIN CRUD ROUTES (ENQUIRIES, CONSENT, SETTINGS, DEVICE TOKENS)
-  // ---------------------------------------------------------------------------
-  app.patch('/api/enquiries/:id', (req: Request, res: Response) => {
+  app.patch('/api/enquiries/:id', requireSameOriginMutation, (req: Request, res: Response) => {
     const enquiry = store.enquiries.find((e) => e.id === req.params.id);
     if (!enquiry) {
       res.status(404).json({ error: 'Enquiry not found.' });
@@ -931,7 +827,7 @@ async function startServer() {
       staffNotes?: string;
     };
 
-    const allowedStatuses: EnquiryFollowUpStatus[] = ['open', 'pending_callback', 'completed'];
+    const allowedStatuses: EnquiryFollowUpStatus[] = ['pending', 'contacted', 'resolved'];
     if (body.followUpStatus && allowedStatuses.includes(body.followUpStatus)) {
       enquiry.followUpStatus = body.followUpStatus;
       const linkedCall = store.calls.find((c) => c.enquiryId === enquiry.id);
@@ -948,17 +844,16 @@ async function startServer() {
     enquiry.updatedAtIso = new Date().toISOString();
 
     store.addActivity(
-      'Clinic Admin',
+      'Clinic Staff',
       'Enquiry follow-up updated',
       'enquiry',
-      `${enquiry.callerName} marked ${enquiry.followUpStatus.replace(/_/g, ' ')}.`,
-      enquiry.isDemoRecord
+      `${enquiry.callerName} marked ${enquiry.followUpStatus}.`
     );
 
     res.json({ ok: true, enquiry });
   });
 
-  app.post('/api/consent', (req: Request, res: Response) => {
+  app.post('/api/consent', requireSameOriginMutation, (req: Request, res: Response) => {
     const body = (req.body ?? {}) as {
       phoneNumber?: string;
       patientName?: string;
@@ -997,9 +892,8 @@ async function startServer() {
         source,
         documentedAt: status === 'opted_in' ? nowIso : null,
         optedOutAt: status === 'opted_out' ? nowIso : null,
-        recordedBy: 'Clinic Admin',
+        recordedBy: 'Clinic Staff',
         notes: (body.notes ?? '').trim().slice(0, 500),
-        isDemoRecord: true,
       };
       store.consentRecords.unshift(record);
     }
@@ -1010,17 +904,16 @@ async function startServer() {
     }
 
     store.addActivity(
-      'Clinic Admin',
+      'Clinic Staff',
       'Consent record updated',
       'consent',
-      `${normalizedPhone} -> ${status.replace(/_/g, ' ')} (${source.replace(/_/g, ' ')})`,
-      true
+      `${normalizedPhone} -> ${status.replace(/_/g, ' ')} (${source.replace(/_/g, ' ')})`
     );
 
     res.status(200).json({ ok: true, consent: record });
   });
 
-  app.patch('/api/settings', (req: Request, res: Response) => {
+  app.patch('/api/settings', requireSameOriginMutation, (req: Request, res: Response) => {
     const patch = (req.body ?? {}) as Partial<ClinicSettings>;
 
     if (Array.isArray(patch.schedule) && patch.schedule.length === 7) {
@@ -1091,46 +984,12 @@ async function startServer() {
       'Clinic Admin',
       'Clinic settings saved',
       'settings',
-      `Updated schedule/messages/suppression (${store.settings.duplicateSuppressionMinutes} min).`,
-      true
+      `Updated schedule/messages/suppression (${store.settings.duplicateSuppressionMinutes} min).`
     );
 
     res.json({ ok: true, settings: store.settings });
   });
 
-  app.post('/api/devices/token', (req: Request, res: Response) => {
-    const deviceId = String((req.body as { deviceId?: string })?.deviceId ?? 'dev_kurnool_desk_01').trim();
-    const device = store.devices.find((d) => d.id === deviceId);
-    if (!device) {
-      res.status(404).json({ error: 'Device record not found.' });
-      return;
-    }
-
-    const token = `tca_dev_${crypto.randomBytes(24).toString('hex')}`;
-    store.deviceTokens.set(device.id, token);
-    device.tokenHint = `${token.slice(0, 12)}...${token.slice(-4)}`;
-    device.status = 'test_mode_only';
-    device.verificationState = 'registered_test_only';
-
-    store.addActivity(
-      'Clinic Admin',
-      'Test-mode Android device token generated',
-      'device',
-      `Issued bearer credential (${device.tokenHint}) for ${device.id}. Physical handset verification still pending.`,
-      true
-    );
-
-    res.status(201).json({
-      ok: true,
-      deviceId: device.id,
-      bearerTokenOneTimeDisplay: token,
-      warning:
-        'Copy this token now into the native Kotlin Android companion app secure storage (EncryptedSharedPreferences). It will not be shown again.',
-      device,
-    });
-  });
-
-  // Error handler for malformed JSON bodies
   app.use((err: Error, _req: Request, res: Response, next: NextFunction) => {
     if (err instanceof SyntaxError) {
       res.status(400).json({ error: 'Invalid JSON request body.' });

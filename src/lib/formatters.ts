@@ -42,8 +42,8 @@ export function formatWhatsAppCallStatus(status: CallWhatsAppStatus): {
       return { label: 'Read', toneClass: 'text-emerald-700' };
     case 'delivered':
       return { label: 'Delivered', toneClass: 'text-emerald-700' };
-    case 'sent_test_mode':
-      return { label: 'Sent (Test Mode)', toneClass: 'text-zinc-900' };
+    case 'sent':
+      return { label: 'Sent', toneClass: 'text-zinc-900' };
     case 'failed':
       return { label: 'Delivery Failed', toneClass: 'text-red-700' };
     case 'blocked_no_opt_in':
@@ -52,6 +52,8 @@ export function formatWhatsAppCallStatus(status: CallWhatsAppStatus): {
       return { label: 'Blocked — Opted Out', toneClass: 'text-red-700' };
     case 'suppressed_duplicate':
       return { label: 'Suppressed — Duplicate', toneClass: 'text-zinc-500' };
+    case 'not_configured':
+      return { label: 'Meta API Not Configured', toneClass: 'text-amber-700' };
   }
 }
 
@@ -60,12 +62,12 @@ export function formatEnquiryStatus(status: EnquiryFollowUpStatus | 'no_reply_ye
   toneClass: string;
 } {
   switch (status) {
-    case 'open':
-      return { label: 'Open', toneClass: 'text-zinc-900 font-semibold' };
-    case 'pending_callback':
-      return { label: 'Pending Callback', toneClass: 'text-amber-700 font-medium' };
-    case 'completed':
-      return { label: 'Completed', toneClass: 'text-emerald-700 font-medium' };
+    case 'pending':
+      return { label: 'Pending', toneClass: 'text-zinc-950 font-semibold' };
+    case 'contacted':
+      return { label: 'Contacted', toneClass: 'text-amber-700 font-medium' };
+    case 'resolved':
+      return { label: 'Resolved', toneClass: 'text-emerald-700 font-medium' };
     case 'no_reply_yet':
       return { label: 'Awaiting Reply', toneClass: 'text-zinc-500' };
   }
@@ -82,8 +84,6 @@ export function formatDeliveryStatus(status: MessageDeliveryStatus): {
       return { label: 'Delivered', toneClass: 'text-emerald-700' };
     case 'sent':
       return { label: 'Sent', toneClass: 'text-zinc-800' };
-    case 'sent_test_mode':
-      return { label: 'Sent (Test Mode)', toneClass: 'text-zinc-700' };
     case 'queued':
       return { label: 'Queued', toneClass: 'text-zinc-500' };
     case 'received':

@@ -70,22 +70,17 @@ export interface ClinicSettings {
   updatedBy: string;
 }
 
-export type DeviceVerificationState = 'not_tested_on_handset' | 'registered_test_only' | 'verified_live';
+export type DeviceVerificationState = 'awaiting_first_event' | 'active';
 
 export interface CompanionDevice {
   id: string;
   deviceName: string;
-  manufacturerModel: string;
-  androidVersion: string;
-  appVersion: string;
+  automationTool: 'MacroDroid';
   simLabel: string;
   verificationState: DeviceVerificationState;
-  status: 'unverified_setup_pending' | 'test_mode_only' | 'offline';
-  tokenHint: string;
-  lastHeartbeatAt: string | null;
+  lastEventAt: string | null;
   eventsSubmittedCount: number;
   notes: string;
-  isDemoRecord: boolean;
 }
 
 export type ConsentStatus = 'opted_in' | 'opted_out' | 'no_consent';
@@ -107,7 +102,6 @@ export interface ConsentRecord {
   optedOutAt: string | null;
   recordedBy: string;
   notes: string;
-  isDemoRecord: boolean;
 }
 
 export interface PatientRecord {
@@ -117,21 +111,21 @@ export interface PatientRecord {
   preferredDoctor: string | null;
   totalMissedCalls: number;
   lastContactAt: string;
-  isDemoRecord: boolean;
 }
 
 export type CallRecordStatus = 'missed_unanswered' | 'duplicate_suppressed';
 
 export type CallWhatsAppStatus =
-  | 'sent_test_mode'
+  | 'sent'
   | 'delivered'
   | 'read'
   | 'failed'
   | 'blocked_no_opt_in'
   | 'blocked_opted_out'
-  | 'suppressed_duplicate';
+  | 'suppressed_duplicate'
+  | 'not_configured';
 
-export type EnquiryFollowUpStatus = 'open' | 'pending_callback' | 'completed';
+export type EnquiryFollowUpStatus = 'pending' | 'contacted' | 'resolved';
 
 export interface MissedCallRecord {
   id: string;
@@ -149,7 +143,6 @@ export interface MissedCallRecord {
   enquiryStatus: EnquiryFollowUpStatus | 'no_reply_yet';
   scenario: 'sunday_closed' | 'weekday_missed';
   complianceNote: string;
-  isDemoRecord: boolean;
 }
 
 export interface PatientEnquiry {
@@ -166,14 +159,12 @@ export interface PatientEnquiry {
   autoAckSent: boolean;
   staffNotes: string;
   updatedAtIso: string;
-  isDemoRecord: boolean;
 }
 
 export type MessageDirection = 'outbound' | 'inbound';
 
 export type MessageDeliveryStatus =
   | 'queued'
-  | 'sent_test_mode'
   | 'sent'
   | 'delivered'
   | 'read'
@@ -202,8 +193,6 @@ export interface WhatsAppMessage {
   deliveryStatus: MessageDeliveryStatus;
   failureReason: string | null;
   retryCount: number;
-  mode: 'test' | 'live';
-  isDemoRecord: boolean;
 }
 
 export interface ConversationThread {
@@ -217,7 +206,6 @@ export interface ConversationThread {
   unreadCount: number;
   scenario: 'sunday_closed' | 'weekday_missed';
   consentStatus: ConsentStatus;
-  isDemoRecord: boolean;
 }
 
 export interface ActivityLog {
@@ -227,30 +215,31 @@ export interface ActivityLog {
   action: string;
   category: 'call_event' | 'whatsapp' | 'consent' | 'enquiry' | 'settings' | 'device';
   detail: string;
-  isDemoRecord: boolean;
 }
 
 export interface SystemRuntimeStatus {
-  mode: 'demo_test' | 'live';
-  whatsappMode: 'test' | 'live';
   whatsappCredentialsConfigured: boolean;
+  whatsappWebhookConfigured: boolean;
+  macrodroidSecretConfigured: boolean;
   firebaseConnected: boolean;
-  androidDeviceVerifiedOnHandset: boolean;
+  firebaseProjectId: string | null;
   timezone: 'Asia/Kolkata';
+  publicBaseUrl: string;
   webhookPath: string;
   callEventsPath: string;
   currentKolkataTime: string;
   currentKolkataWeekday: WeekdayKey;
   isCurrentlySunday: boolean;
+  missingSecrets: string[];
 }
 
 export interface DashboardMetrics {
   totalMissedCalls: number;
   whatsappMessagesSent: number;
   deliveryFailures: number;
-  openEnquiries: number;
-  pendingCallbacks: number;
-  completedFollowUps: number;
+  pendingEnquiries: number;
+  contactedEnquiries: number;
+  resolvedEnquiries: number;
 }
 
 export interface DashboardStatePayload {
@@ -268,12 +257,11 @@ export interface DashboardStatePayload {
   users: StaffUser[];
 }
 
-export interface CallEventInput {
-  eventId: string;
+export interface MacroDroidCallEventInput {
+  eventId?: string;
   deviceId: string;
   callerPhone: string;
   callerName?: string;
-  occurredAtIso: string;
-  callState?: 'MISSED' | 'REJECTED_UNANSWERED';
-  ringDurationSeconds?: number;
+  callTimestamp: string;
+  callStatus: string;
 }

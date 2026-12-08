@@ -114,8 +114,78 @@ export function getKolkataTimeInfo(input: Date | string): KolkataTimeInfo {
 }
 
 /**
+ * Parses timestamps sent by MacroDroid HTTP Request actions:
+ * - ISO-8601 strings (e.g. "2026-11-29T10:45:00+05:30" or UTC "Z")
+ * - Unix epoch seconds (10 digits) or milliseconds (13 digits)
+ * - Local IST date-time string without offset (e.g. "2026-11-29 10:45:00" -> treated as +05:30)
+ */
+export function parseMacroDroidTimestamp(raw: string | number | undefined): string | null {
+  if (raw === undefined || raw === null) return null;
+  const text = String(raw).trim();
+  if (!text) return null;
+
+  // Unix epoch seconds (10 digits)
+  if (/^\d{10}$/.test(text)) {
+    const d = new Date(Number.parseInt(text, 10) * 1000);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+
+  // Unix epoch milliseconds (13 digits)
+  if (/^\d{13}$/.test(text)) {
+    const d = new Date(Number.parseInt(text, 10));
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+
+  // MacroDroid formatted YYYY-MM-DD HH:mm:ss or YYYY-MM-DDTHH:mm:ss without timezone -> assume Asia/Kolkata (+05:30)
+  const localMatch = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})[T ](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/);
+  if (localMatch) {
+    const [, y, m, d, hh, mm, ss = '00'] = localMatch;
+    const isoIst = `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}T${hh.padStart(2, '0')}:${mm.padStart(2, '0')}:${ss.padStart(2, '0')}+05:30`;
+    const parsed = new Date(isoIst);
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  }
+
+  // Standard ISO-8601 with explicit offset (including single-digit MacroDroid fields like 2026-11-29T9:5:3+05:30)
+  const offsetMatch = text.match(
+    /^(\d{4})-(\d{1,2})-(\d{1,2})[T ](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?([Zz]|[+-]\d{2}:\d{2})$/
+  );
+  if (offsetMatch) {
+    const [, y, m, d, hh, mm, ss = '00', tz] = offsetMatch;
+    const normalized = `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}T${hh.padStart(2, '0')}:${mm.padStart(2, '0')}:${ss.padStart(2, '0')}${tz}`;
+    const parsed = new Date(normalized);
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  }
+
+  const fallback = new Date(text);
+  return Number.isNaN(fallback.getTime()) ? null : fallback.toISOString();
+}
+
+/**
+ * Generates a deterministic idempotency key for MacroDroid call events
+ * (bucketed to 1-minute resolution when no explicit eventId is provided).
+ */
+export function buildMacroDroidEventId(params: {
+  explicitEventId?: string;
+  deviceId: string;
+  callerPhoneE164: string;
+  occurredAtIso: string;
+}): string {
+  const cleanExplicit = params.explicitEventId?.trim();
+  if (cleanExplicit && /^[a-zA-Z0-9_\-:.]{4,128}$/.test(cleanExplicit)) {
+    return cleanExplicit;
+  }
+  const minuteBucket = params.occurredAtIso.slice(0, 16); // YYYY-MM-DDTHH:mm
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${params.deviceId}|${params.callerPhoneE164}|${minuteBucket}`)
+    .digest('hex')
+    .slice(0, 24);
+  return `md_${digest}`;
+}
+
+/**
  * Normalizes Indian mobile numbers to strict E.164 (+91XXXXXXXXXX).
- * Returns null if the number is invalid or too short.
+ * Returns null if the number is invalid or private/withheld.
  */
 export function normalizeIndianPhone(raw: string): string | null {
   const trimmed = raw.trim();
@@ -172,12 +242,11 @@ export function checkWhatsAppEligibility(params: {
   const { phoneNumber, occurredAtIso, consent, recentCalls, duplicateSuppressionMinutes } = params;
   const nowMs = new Date(occurredAtIso).getTime();
 
-  // Check duplicate suppression window first so repeat missed calls don't trigger redundant sends
   const windowMs = Math.max(1, duplicateSuppressionMinutes) * 60 * 1000;
   const duplicateCall = recentCalls.find((call) => {
     if (call.callerPhone !== phoneNumber) return false;
     if (
-      call.whatsappStatus !== 'sent_test_mode' &&
+      call.whatsappStatus !== 'sent' &&
       call.whatsappStatus !== 'delivered' &&
       call.whatsappStatus !== 'read'
     ) {
@@ -351,8 +420,7 @@ export function detectPreferredDoctor(text: string): string {
 }
 
 /**
- * Verifies HMAC-SHA256 signatures (Meta X-Hub-Signature-256 or Android companion X-Tanvi-Signature)
- * using constant-time comparison to prevent timing attacks.
+ * Verifies HMAC-SHA256 signatures (Meta X-Hub-Signature-256) using constant-time comparison.
  */
 export function verifyHmacSignature(
   rawPayload: string | Buffer,
@@ -384,6 +452,17 @@ export function verifyHmacSignature(
 }
 
 /**
+ * Constant-time comparison for shared HTTP header secrets (e.g., X-Tanvi-Device-Secret).
+ */
+export function verifySharedSecret(provided: string | undefined, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided.trim(), 'utf8');
+  const b = Buffer.from(expected.trim(), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+/**
  * Computes the 6 administrative dashboard KPI metrics deterministically.
  */
 export function computeDashboardMetrics(
@@ -394,7 +473,6 @@ export function computeDashboardMetrics(
   const outboundMessages = messages.filter((m) => m.direction === 'outbound');
   const sentCount = outboundMessages.filter(
     (m) =>
-      m.deliveryStatus === 'sent_test_mode' ||
       m.deliveryStatus === 'sent' ||
       m.deliveryStatus === 'delivered' ||
       m.deliveryStatus === 'read'
@@ -405,8 +483,8 @@ export function computeDashboardMetrics(
     totalMissedCalls: calls.length,
     whatsappMessagesSent: sentCount,
     deliveryFailures,
-    openEnquiries: enquiries.filter((e) => e.followUpStatus === 'open').length,
-    pendingCallbacks: enquiries.filter((e) => e.followUpStatus === 'pending_callback').length,
-    completedFollowUps: enquiries.filter((e) => e.followUpStatus === 'completed').length,
+    pendingEnquiries: enquiries.filter((e) => e.followUpStatus === 'pending').length,
+    contactedEnquiries: enquiries.filter((e) => e.followUpStatus === 'contacted').length,
+    resolvedEnquiries: enquiries.filter((e) => e.followUpStatus === 'resolved').length,
   };
 }

@@ -1,0 +1,278 @@
+{
+  "entities": {
+    "StaffUser": {
+      "title": "StaffUser",
+      "description": "Authorised clinic administrator or front-desk staff account.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "staff"] },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["email", "displayName", "role", "active", "createdAt"]
+    },
+    "ClinicSettings": {
+      "title": "ClinicSettings",
+      "description": "Clinic working schedule, Asia/Kolkata timezone, approved template names, and notification settings.",
+      "type": "object",
+      "properties": {
+        "clinicName": { "type": "string", "maxLength": 120 },
+        "location": { "type": "string", "maxLength": 160 },
+        "timezone": { "type": "string", "enum": ["Asia/Kolkata"] },
+        "duplicateSuppressionMinutes": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "updatedBy": { "type": "string", "maxLength": 120 }
+      },
+      "required": ["clinicName", "location", "timezone", "duplicateSuppressionMinutes", "updatedAt", "updatedBy"]
+    },
+    "CompanionDevice": {
+      "title": "CompanionDevice",
+      "description": "Clinic Android phone running MacroDroid.",
+      "type": "object",
+      "properties": {
+        "deviceName": { "type": "string", "maxLength": 120 },
+        "automationTool": { "type": "string", "enum": ["MacroDroid"] },
+        "simLabel": { "type": "string", "maxLength": 120 },
+        "verificationState": { "type": "string", "enum": ["awaiting_first_event", "active"] },
+        "eventsSubmittedCount": { "type": "number" },
+        "lastEventAt": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["deviceName", "automationTool", "simLabel", "verificationState", "eventsSubmittedCount"]
+    },
+    "MissedCallRecord": {
+      "title": "MissedCallRecord",
+      "description": "Unanswered call event submitted by MacroDroid.",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-:.]+$" },
+        "deviceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-.]+$" },
+        "callerPhone": { "type": "string", "maxLength": 20, "pattern": "^\\+[0-9]{10,15}$" },
+        "callerName": { "type": "string", "maxLength": 120 },
+        "timestampIso": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "weekday": {
+          "type": "string",
+          "enum": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        },
+        "isSunday": { "type": "boolean" },
+        "callStatus": { "type": "string", "enum": ["missed_unanswered", "duplicate_suppressed"] },
+        "whatsappStatus": {
+          "type": "string",
+          "enum": [
+            "sent",
+            "delivered",
+            "read",
+            "failed",
+            "blocked_no_opt_in",
+            "blocked_opted_out",
+            "suppressed_duplicate",
+            "not_configured"
+          ]
+        },
+        "enquiryStatus": { "type": "string", "enum": ["pending", "contacted", "resolved", "no_reply_yet"] },
+        "scenario": { "type": "string", "enum": ["sunday_closed", "weekday_missed"] },
+        "complianceNote": { "type": "string", "maxLength": 500 }
+      },
+      "required": [
+        "eventId",
+        "deviceId",
+        "callerPhone",
+        "callerName",
+        "timestampIso",
+        "weekday",
+        "isSunday",
+        "callStatus",
+        "whatsappStatus",
+        "enquiryStatus",
+        "scenario"
+      ]
+    },
+    "PatientRecord": {
+      "title": "PatientRecord",
+      "description": "Clinic caller contact summary.",
+      "type": "object",
+      "properties": {
+        "phoneNumber": { "type": "string", "maxLength": 20, "pattern": "^\\+[0-9]{10,15}$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "preferredDoctor": { "type": "string", "maxLength": 120 },
+        "totalMissedCalls": { "type": "number" },
+        "lastContactAt": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": ["phoneNumber", "displayName", "totalMissedCalls", "lastContactAt"]
+    },
+    "ConsentRecord": {
+      "title": "ConsentRecord",
+      "description": "Documented patient WhatsApp opt-in or opt-out record.",
+      "type": "object",
+      "properties": {
+        "phoneNumber": { "type": "string", "maxLength": 20, "pattern": "^\\+[0-9]{10,15}$" },
+        "patientName": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["opted_in", "opted_out", "no_consent"] },
+        "source": {
+          "type": "string",
+          "enum": [
+            "front_desk_registration",
+            "clinic_intake_form",
+            "patient_whatsapp_initiation",
+            "none_recorded",
+            "whatsapp_stop_keyword"
+          ]
+        },
+        "recordedBy": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["phoneNumber", "patientName", "status", "source", "recordedBy"]
+    },
+    "ConversationThread": {
+      "title": "ConversationThread",
+      "description": "WhatsApp conversation thread with 24-hour customer service window metadata.",
+      "type": "object",
+      "properties": {
+        "phoneNumber": { "type": "string", "maxLength": 20, "pattern": "^\\+[0-9]{10,15}$" },
+        "patientName": { "type": "string", "maxLength": 120 },
+        "lastMessageAtIso": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "lastMessagePreview": { "type": "string", "maxLength": 200 },
+        "autoAckSentForLatestCycle": { "type": "boolean" },
+        "scenario": { "type": "string", "enum": ["sunday_closed", "weekday_missed"] },
+        "consentStatus": { "type": "string", "enum": ["opted_in", "opted_out", "no_consent"] }
+      },
+      "required": [
+        "phoneNumber",
+        "patientName",
+        "lastMessageAtIso",
+        "lastMessagePreview",
+        "autoAckSentForLatestCycle",
+        "scenario",
+        "consentStatus"
+      ]
+    },
+    "WhatsAppMessage": {
+      "title": "WhatsAppMessage",
+      "description": "Official Meta WhatsApp Cloud API message log entry.",
+      "type": "object",
+      "properties": {
+        "wamid": { "type": "string", "maxLength": 200 },
+        "conversationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "phoneNumber": { "type": "string", "maxLength": 20, "pattern": "^\\+[0-9]{10,15}$" },
+        "direction": { "type": "string", "enum": ["outbound", "inbound"] },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "template_sunday_closed",
+            "template_weekday_missed",
+            "auto_ack_sunday",
+            "auto_ack_weekday",
+            "patient_reply",
+            "staff_manual_template",
+            "opt_out_confirmation"
+          ]
+        },
+        "body": { "type": "string", "maxLength": 2048 },
+        "timestampIso": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "deliveryStatus": {
+          "type": "string",
+          "enum": ["queued", "sent", "delivered", "read", "failed", "received"]
+        },
+        "retryCount": { "type": "number" }
+      },
+      "required": [
+        "wamid",
+        "conversationId",
+        "phoneNumber",
+        "direction",
+        "kind",
+        "body",
+        "timestampIso",
+        "deliveryStatus",
+        "retryCount"
+      ]
+    },
+    "PatientEnquiry": {
+      "title": "PatientEnquiry",
+      "description": "Incoming patient WhatsApp enquiry tracked for clinic staff follow-up.",
+      "type": "object",
+      "properties": {
+        "callerPhone": { "type": "string", "maxLength": 20, "pattern": "^\\+[0-9]{10,15}$" },
+        "callerName": { "type": "string", "maxLength": 120 },
+        "conversationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "purpose": { "type": "string", "maxLength": 2000 },
+        "preferredDoctor": { "type": "string", "maxLength": 120 },
+        "receivedAtIso": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "followUpStatus": { "type": "string", "enum": ["pending", "contacted", "resolved"] },
+        "autoAckSent": { "type": "boolean" },
+        "staffNotes": { "type": "string", "maxLength": 1000 },
+        "updatedAtIso": { "type": "string", "format": "date-time", "maxLength": 40 }
+      },
+      "required": [
+        "callerPhone",
+        "callerName",
+        "conversationId",
+        "purpose",
+        "preferredDoctor",
+        "receivedAtIso",
+        "followUpStatus",
+        "autoAckSent",
+        "updatedAtIso"
+      ]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable operational audit entry.",
+      "type": "object",
+      "properties": {
+        "timestampIso": { "type": "string", "format": "date-time", "maxLength": 40 },
+        "actor": { "type": "string", "maxLength": 120 },
+        "action": { "type": "string", "maxLength": 160 },
+        "category": {
+          "type": "string",
+          "enum": ["call_event", "whatsapp", "consent", "enquiry", "settings", "device"]
+        },
+        "detail": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["timestampIso", "actor", "action", "category", "detail"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/StaffUser" },
+      "description": "Authorised clinic administrators and front-desk staff."
+    },
+    "/clinicSettings/{settingsId}": {
+      "schema": { "$ref": "#/entities/ClinicSettings" },
+      "description": "Clinic operating schedule, templates, and notification configuration."
+    },
+    "/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/CompanionDevice" },
+      "description": "Authorised clinic Android handsets running MacroDroid."
+    },
+    "/calls/{callId}": {
+      "schema": { "$ref": "#/entities/MissedCallRecord" },
+      "description": "Missed calls reported by MacroDroid."
+    },
+    "/patients/{patientId}": {
+      "schema": { "$ref": "#/entities/PatientRecord" },
+      "description": "Clinic caller contact directory."
+    },
+    "/consentRecords/{consentId}": {
+      "schema": { "$ref": "#/entities/ConsentRecord" },
+      "description": "Documented patient WhatsApp opt-in and opt-out records."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/ConversationThread" },
+      "description": "WhatsApp conversation threads and 24-hour window state."
+    },
+    "/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/WhatsAppMessage" },
+      "description": "Official Meta WhatsApp Cloud API outbound and inbound messages."
+    },
+    "/enquiries/{enquiryId}": {
+      "schema": { "$ref": "#/entities/PatientEnquiry" },
+      "description": "Structured patient enquiries with pending/contacted/resolved follow-up status."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Append-only clinic audit log."
+    }
+  }
+}

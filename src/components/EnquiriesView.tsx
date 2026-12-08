@@ -33,7 +33,7 @@ export function EnquiriesView({
   const [doctorFilter, setDoctorFilter] = useState<'all' | 'gastro' | 'derm' | 'unspecified'>('all');
   const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId);
 
-  const [editStatus, setEditStatus] = useState<EnquiryFollowUpStatus>('open');
+  const [editStatus, setEditStatus] = useState<EnquiryFollowUpStatus>('pending');
   const [editDoctor, setEditDoctor] = useState('Not specified');
   const [editNotes, setEditNotes] = useState('');
   const [saving, setSaving] = useState(false);
@@ -93,7 +93,7 @@ export function EnquiriesView({
         <div>
           <h2 className="text-xl font-semibold text-zinc-950">Patient Enquiries</h2>
           <p className="text-xs text-zinc-500 mt-1">
-            Structured follow-up queue captured from WhatsApp replies. Staff call patients back directly on the clinic phone—no automated appointment confirmations or medical advice.
+            Incoming WhatsApp patient replies captured via verified Meta webhooks. Authorised staff can mark enquiries as pending, contacted, or resolved. No medical advice or automated booking confirmations.
           </p>
         </div>
 
@@ -101,9 +101,9 @@ export function EnquiriesView({
           {(
             [
               { id: 'all', label: 'All' },
-              { id: 'open', label: 'Open' },
-              { id: 'pending_callback', label: 'Pending Callback' },
-              { id: 'completed', label: 'Completed' },
+              { id: 'pending', label: 'Pending' },
+              { id: 'contacted', label: 'Contacted' },
+              { id: 'resolved', label: 'Resolved' },
             ] as const
           ).map((tab) => (
             <button
@@ -163,11 +163,20 @@ export function EnquiriesView({
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 items-start">
-        <div className={`${selectedEnquiry ? 'xl:col-span-2' : 'xl:col-span-3'} border border-zinc-200 rounded-lg bg-white overflow-hidden`}>
+        <div
+          className={`${selectedEnquiry ? 'xl:col-span-2' : 'xl:col-span-3'} border border-zinc-200 rounded-lg bg-white overflow-hidden`}
+        >
           {filteredEnquiries.length === 0 ? (
-            <p className="p-12 text-center text-sm text-zinc-500">
-              No patient enquiries match the selected filters.
-            </p>
+            <div className="p-12 text-center space-y-2">
+              <p className="text-sm font-medium text-zinc-900">
+                {enquiries.length === 0
+                  ? 'No patient enquiries received yet'
+                  : 'No patient enquiries match the selected filters'}
+              </p>
+              <p className="text-xs text-zinc-500 max-w-md mx-auto">
+                Incoming WhatsApp replies from patients will be listed here automatically once the Meta WhatsApp webhook is connected.
+              </p>
+            </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
@@ -293,9 +302,9 @@ export function EnquiriesView({
                   onChange={(e) => setEditStatus(e.target.value as EnquiryFollowUpStatus)}
                   className="w-full px-3 py-2 text-sm border border-zinc-300 rounded-md bg-white focus:border-zinc-900 focus:outline-none"
                 >
-                  <option value="open">Open</option>
-                  <option value="pending_callback">Pending Callback</option>
-                  <option value="completed">Completed</option>
+                  <option value="pending">Pending</option>
+                  <option value="contacted">Contacted</option>
+                  <option value="resolved">Resolved</option>
                 </select>
               </div>
 

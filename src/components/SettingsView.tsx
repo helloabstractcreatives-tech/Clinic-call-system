@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { Check, Copy } from 'lucide-react';
 import type { ClinicSettings, SystemRuntimeStatus } from '../types/clinic';
 
 interface SettingsViewProps {
@@ -38,6 +39,10 @@ export function SettingsView({ settings, system, onSaveSettings }: SettingsViewP
 
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState<'webhook' | 'calls' | null>(null);
+
+  const webhookUrl = `${system.publicBaseUrl}${system.webhookPath}`;
+  const callEventsUrl = `${system.publicBaseUrl}${system.callEventsPath}`;
 
   useEffect(() => {
     setSundayTemplateName(settings.templates.sundayClosedTemplateName);
@@ -52,6 +57,16 @@ export function SettingsView({ settings, system, onSaveSettings }: SettingsViewP
     setNotifyOnSundayEnquiry(settings.notifications.notifyOnSundayEnquiry);
     setNotifyEmail(settings.notifications.notifyEmail);
   }, [settings]);
+
+  async function copyEndpoint(text: string, which: 'webhook' | 'calls') {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedUrl(which);
+      window.setTimeout(() => setCopiedUrl((prev) => (prev === which ? null : prev)), 2000);
+    } catch {
+      // Ignore if clipboard API blocked
+    }
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -84,40 +99,105 @@ export function SettingsView({ settings, system, onSaveSettings }: SettingsViewP
   return (
     <form onSubmit={handleSubmit} className="space-y-8 max-w-4xl">
       <div className="pb-4 border-b border-zinc-200">
-        <h2 className="text-xl font-semibold text-zinc-950">Clinic Administration Settings</h2>
+        <h2 className="text-xl font-semibold text-zinc-950">
+          Clinic Settings, Webhooks &amp; Deployment
+        </h2>
         <p className="text-xs text-zinc-500 mt-1">
-          Configure approved WhatsApp message templates, single automatic acknowledgements, duplicate-message suppression, and staff notifications. API keys and Meta tokens are managed strictly in server-side environment secrets and never exposed in the browser.
+          Configure Meta-approved templates, single automatic acknowledgements, duplicate-message suppression, and staff notifications. All Meta tokens and MacroDroid secrets are read strictly from server environment secrets and never exposed in the browser.
         </p>
       </div>
 
-      {/* Integration Readiness Summary */}
-      <section className="border border-zinc-200 rounded-lg bg-zinc-50 p-5 grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+      {/* Deployment Endpoints & Server Secret Status */}
+      <section className="border border-zinc-200 rounded-lg bg-zinc-50 p-6 space-y-5">
         <div>
-          <p className="text-zinc-500">Firebase Database &amp; Auth</p>
-          <p className="font-semibold text-amber-700 mt-1">
-            {system.firebaseConnected ? 'Connected' : 'Pending Phase 2 Confirmation'}
-          </p>
-          <p className="text-zinc-500 mt-0.5">
-            Recommended region: asia-south1 (Mumbai) for Kurnool, AP.
+          <h3 className="text-sm font-semibold text-zinc-950">
+            Deployed Public HTTPS Endpoints &amp; Server Readiness
+          </h3>
+          <p className="text-xs text-zinc-600 mt-1">
+            Register these exact HTTPS URLs in Meta Developer Console (WhatsApp Webhooks) and MacroDroid on the clinic Android handset.
           </p>
         </div>
-        <div>
-          <p className="text-zinc-500">Meta WhatsApp Cloud API</p>
-          <p className="font-semibold text-amber-700 mt-1">
-            {system.whatsappCredentialsConfigured
-              ? `Configured (${system.whatsappMode} mode)`
-              : 'Test Mode (Server Secrets Pending)'}
-          </p>
-          <p className="font-mono text-[11px] text-zinc-500 mt-0.5">
-            Webhook: {system.webhookPath}
-          </p>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <div className="bg-white border border-zinc-200 rounded-md p-4 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-zinc-900">Meta WhatsApp Webhook URL</span>
+              <button
+                type="button"
+                onClick={() => copyEndpoint(webhookUrl, 'webhook')}
+                className="inline-flex items-center gap-1 text-zinc-600 hover:text-zinc-950 cursor-pointer"
+              >
+                {copiedUrl === 'webhook' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copiedUrl === 'webhook' ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+            <p className="font-mono text-[11px] text-zinc-800 break-all">{webhookUrl}</p>
+            <p className="text-zinc-500">
+              Supports Meta <span className="font-mono">GET</span> verification challenge and{' '}
+              <span className="font-mono">POST</span> <span className="font-mono">X-Hub-Signature-256</span> events.
+            </p>
+          </div>
+
+          <div className="bg-white border border-zinc-200 rounded-md p-4 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-zinc-900">MacroDroid Call-Events URL</span>
+              <button
+                type="button"
+                onClick={() => copyEndpoint(callEventsUrl, 'calls')}
+                className="inline-flex items-center gap-1 text-zinc-600 hover:text-zinc-950 cursor-pointer"
+              >
+                {copiedUrl === 'calls' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copiedUrl === 'calls' ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+            <p className="font-mono text-[11px] text-zinc-800 break-all">{callEventsUrl}</p>
+            <p className="text-zinc-500">
+              Authenticates <span className="font-mono">X-Tanvi-Device-Secret</span> header and deduplicates missed calls.
+            </p>
+          </div>
         </div>
-        <div>
-          <p className="text-zinc-500">Security &amp; Compliance</p>
-          <p className="font-semibold text-emerald-700 mt-1">Opt-In Gate Active</p>
-          <p className="text-zinc-500 mt-0.5">
-            No medical advice · No automated booking confirmation.
-          </p>
+
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 pt-2 border-t border-zinc-200 text-xs">
+          <div>
+            <p className="text-zinc-500">Meta Cloud API</p>
+            <p
+              className={`font-semibold mt-1 ${
+                system.whatsappCredentialsConfigured ? 'text-emerald-700' : 'text-amber-700'
+              }`}
+            >
+              {system.whatsappCredentialsConfigured ? 'Configured' : 'Secrets Pending'}
+            </p>
+          </div>
+          <div>
+            <p className="text-zinc-500">Meta Webhook Secrets</p>
+            <p
+              className={`font-semibold mt-1 ${
+                system.whatsappWebhookConfigured ? 'text-emerald-700' : 'text-amber-700'
+              }`}
+            >
+              {system.whatsappWebhookConfigured ? 'Configured' : 'Secrets Pending'}
+            </p>
+          </div>
+          <div>
+            <p className="text-zinc-500">MacroDroid Secret</p>
+            <p
+              className={`font-semibold mt-1 ${
+                system.macrodroidSecretConfigured ? 'text-emerald-700' : 'text-amber-700'
+              }`}
+            >
+              {system.macrodroidSecretConfigured ? 'Configured' : 'Secret Pending'}
+            </p>
+          </div>
+          <div>
+            <p className="text-zinc-500">Firebase Firestore</p>
+            <p
+              className={`font-semibold mt-1 ${
+                system.firebaseConnected ? 'text-emerald-700' : 'text-amber-700'
+              }`}
+            >
+              {system.firebaseConnected ? 'Connected' : 'Setup Pending'}
+            </p>
+          </div>
         </div>
       </section>
 
@@ -128,7 +208,7 @@ export function SettingsView({ settings, system, onSaveSettings }: SettingsViewP
             Approved Missed-Call WhatsApp Templates
           </h3>
           <p className="text-xs text-zinc-500 mt-1">
-            Business-initiated messages must match Meta-approved template names and wording in Meta Business Manager.
+            Template names must match approved templates in Meta Business Manager (English). Messages are dispatched only when valid patient opt-in exists.
           </p>
         </div>
 
@@ -154,7 +234,7 @@ export function SettingsView({ settings, system, onSaveSettings }: SettingsViewP
                 htmlFor="sunday-closed-message"
                 className="block text-xs font-medium text-zinc-700 mb-1"
               >
-                Sunday Closed Message Copy
+                Sunday Closed Message Copy (Reference)
               </label>
               <textarea
                 id="sunday-closed-message"
@@ -187,7 +267,7 @@ export function SettingsView({ settings, system, onSaveSettings }: SettingsViewP
                 htmlFor="weekday-missed-message"
                 className="block text-xs font-medium text-zinc-700 mb-1"
               >
-                Monday–Saturday Missed-Call Message Copy
+                Monday–Saturday Missed-Call Message Copy (Reference)
               </label>
               <textarea
                 id="weekday-missed-message"
@@ -208,7 +288,7 @@ export function SettingsView({ settings, system, onSaveSettings }: SettingsViewP
             Automatic Patient-Reply Acknowledgements (Max 1 per Cycle)
           </h3>
           <p className="text-xs text-zinc-500 mt-1">
-            Sent once inside Meta&apos;s 24-hour customer-service window after the patient shares the purpose of their call.
+            Sent once inside Meta&apos;s 24-hour customer-service window when a patient replies with the purpose of their call.
           </p>
         </div>
 
@@ -270,7 +350,7 @@ export function SettingsView({ settings, system, onSaveSettings }: SettingsViewP
             className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-zinc-300 rounded-md"
           />
           <p className="text-[11px] text-zinc-500 mt-1">
-            Repeat missed calls from the same caller within this window will be logged without re-sending WhatsApp templates.
+            Repeat missed calls from the same caller within this window are logged without re-sending WhatsApp templates.
           </p>
         </div>
 
@@ -315,6 +395,7 @@ export function SettingsView({ settings, system, onSaveSettings }: SettingsViewP
             type="email"
             value={notifyEmail}
             onChange={(e) => setNotifyEmail(e.target.value)}
+            placeholder="frontdesk@tanviclinic.in"
             className="w-full px-3 py-2 text-sm border border-zinc-300 rounded-md"
           />
         </div>

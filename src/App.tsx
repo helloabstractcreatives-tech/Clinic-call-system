@@ -8,7 +8,6 @@ import { OverviewView } from './components/OverviewView';
 import { ScheduleView } from './components/ScheduleView';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
-import { TestCallModal } from './components/TestCallModal';
 import { TopBar } from './components/TopBar';
 import type {
   ClinicSettings,
@@ -23,7 +22,6 @@ import type {
 export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [testCallModalOpen, setTestCallModalOpen] = useState(false);
 
   const [data, setData] = useState<DashboardStatePayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -78,34 +76,6 @@ export default function App() {
     flashBanner('Patient enquiry follow-up status updated.');
   }
 
-  async function handleSimulatePatientReply(
-    phoneNumber: string,
-    messageText: string,
-    scenarioOverride: 'sunday_ist' | 'weekday_ist' | 'now_ist'
-  ) {
-    const response = await fetch('/api/test/simulate-reply', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phoneNumber, messageText, scenarioOverride }),
-    });
-    const resData = (await response.json()) as {
-      error?: string;
-      optedOut?: boolean;
-      autoAckSent?: boolean;
-    };
-    if (!response.ok) {
-      throw new Error(resData.error ?? 'Failed to simulate reply.');
-    }
-    await fetchDashboardState();
-    if (resData.optedOut) {
-      flashBanner(`Opt-out processed for ${phoneNumber}. Automated WhatsApp messages stopped.`);
-    } else if (resData.autoAckSent) {
-      flashBanner('Patient reply recorded and single automatic acknowledgement sent (Test Mode).');
-    } else {
-      flashBanner('Patient reply recorded (auto-acknowledgement already sent for this cycle).');
-    }
-  }
-
   async function handleSaveConsent(payload: {
     phoneNumber: string;
     patientName: string;
@@ -135,13 +105,13 @@ export default function App() {
         templateType: isSunday ? 'sunday_closed' : 'weekday_missed',
       }),
     });
-    const resData = (await response.json()) as { error?: string; mode?: string };
+    const resData = (await response.json()) as { error?: string };
     await fetchDashboardState();
     if (!response.ok) {
-      flashBanner(resData.error ?? 'Template dispatch blocked by compliance gate.');
+      flashBanner(resData.error ?? 'Template dispatch failed or Meta credentials are not configured.');
       return;
     }
-    flashBanner(`Approved template dispatched to ${phoneNumber} (${resData.mode ?? 'test'} mode).`);
+    flashBanner(`Approved WhatsApp template sent to ${phoneNumber} via Meta Cloud API.`);
   }
 
   async function handleSaveSchedule(schedule: DaySchedule[]) {
@@ -168,22 +138,6 @@ export default function App() {
     }
     await fetchDashboardState();
     flashBanner('Clinic configuration saved.');
-  }
-
-  async function handleGenerateDeviceToken(deviceId: string) {
-    const response = await fetch('/api/devices/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deviceId }),
-    });
-    if (!response.ok) return null;
-    const resData = (await response.json()) as {
-      bearerTokenOneTimeDisplay: string;
-      warning: string;
-    };
-    await fetchDashboardState();
-    flashBanner('Test-mode Android companion device token issued.');
-    return resData;
   }
 
   if (loading) {
@@ -220,7 +174,7 @@ export default function App() {
       <Sidebar
         activeSection={activeSection}
         onSelect={setActiveSection}
-        openEnquiriesCount={data.metrics.openEnquiries + data.metrics.pendingCallbacks}
+        openEnquiriesCount={data.metrics.pendingEnquiries + data.metrics.contactedEnquiries}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
       />
@@ -230,7 +184,7 @@ export default function App() {
           activeSection={activeSection}
           system={data.system}
           onOpenMobileNav={() => setMobileNavOpen(true)}
-          onOpenTestCall={() => setTestCallModalOpen(true)}
+          onOpenMacroDroidGuide={() => setActiveSection('devices')}
         />
 
         {statusBanner && (
@@ -264,7 +218,7 @@ export default function App() {
           {activeSection === 'missed-calls' && (
             <MissedCallsView
               calls={data.calls}
-              onOpenTestCall={() => setTestCallModalOpen(true)}
+              onOpenMacroDroidGuide={() => setActiveSection('devices')}
               onSendManualTemplate={handleSendManualTemplate}
               onRecordConsent={async (phoneNumber, callerName) => {
                 await handleSaveConsent({
@@ -297,7 +251,6 @@ export default function App() {
               messages={data.messages}
               initialConversationId={selectedConversationId}
               onClearInitialConversation={() => setSelectedConversationId(null)}
-              onSimulatePatientReply={handleSimulatePatientReply}
             />
           )}
 
@@ -318,10 +271,7 @@ export default function App() {
           )}
 
           {activeSection === 'devices' && (
-            <DeviceStatusView
-              devices={data.devices}
-              onGenerateDeviceToken={handleGenerateDeviceToken}
-            />
+            <DeviceStatusView devices={data.devices} system={data.system} />
           )}
 
           {activeSection === 'settings' && (
@@ -333,15 +283,6 @@ export default function App() {
           )}
         </main>
       </div>
-
-      <TestCallModal
-        open={testCallModalOpen}
-        onClose={() => setTestCallModalOpen(false)}
-        onSubmitted={async (summary) => {
-          await fetchDashboardState();
-          flashBanner(summary);
-        }}
-      />
     </div>
   );
 }

@@ -32,7 +32,6 @@ export function MessageLogsView({
   const [activeTab, setActiveTab] = useState<'logs' | 'consent'>('logs');
   const [statusFilter, setStatusFilter] = useState<'all' | MessageDeliveryStatus>('all');
 
-  // Consent form state
   const [phoneInput, setPhoneInput] = useState('');
   const [nameInput, setNameInput] = useState('');
   const [statusInput, setStatusInput] = useState<ConsentStatus>('opted_in');
@@ -113,7 +112,7 @@ export function MessageLogsView({
         <div className="space-y-4">
           <div className="flex items-center justify-between gap-3">
             <p className="text-xs text-zinc-500">
-              Showing {filteredMessages.length} message events · Official Cloud API only (no WhatsApp Web automation)
+              Showing {filteredMessages.length} real Cloud API message events
             </p>
             <div className="flex items-center gap-2">
               <label htmlFor="log-status-filter" className="text-xs text-zinc-500">
@@ -126,7 +125,7 @@ export function MessageLogsView({
                 className="px-3 py-1.5 text-xs border border-zinc-300 rounded-md bg-white"
               >
                 <option value="all">All</option>
-                <option value="sent_test_mode">Sent (Test Mode)</option>
+                <option value="sent">Sent</option>
                 <option value="delivered">Delivered</option>
                 <option value="read">Read</option>
                 <option value="received">Received</option>
@@ -136,58 +135,67 @@ export function MessageLogsView({
           </div>
 
           <div className="border border-zinc-200 rounded-lg bg-white overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-zinc-200 bg-zinc-50 text-xs font-medium text-zinc-500">
-                    <th className="py-3 px-5">Recipient / Sender</th>
-                    <th className="py-3 px-4">Direction &amp; Type</th>
-                    <th className="py-3 px-4">Template / Message ID</th>
-                    <th className="py-3 px-4">Timestamp (IST)</th>
-                    <th className="py-3 px-5">Delivery Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-zinc-200 text-sm">
-                  {filteredMessages.map((msg) => {
-                    const delivery = formatDeliveryStatus(msg.deliveryStatus);
-                    return (
-                      <tr key={msg.id} className="hover:bg-zinc-50/70 align-top">
-                        <td className="py-3 px-5 font-mono text-xs tabular-nums text-zinc-900 whitespace-nowrap">
-                          {msg.phoneNumber}
-                        </td>
-                        <td className="py-3 px-4 text-xs text-zinc-700 whitespace-nowrap">
-                          <span className="font-medium capitalize">{msg.direction}</span>
-                          <span className="block text-zinc-500">
-                            {msg.kind.replace(/_/g, ' ')}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 max-w-xs">
-                          <p className="font-mono text-[11px] text-zinc-800 truncate">
-                            {msg.templateName ?? 'Session Message (24h Window)'}
-                          </p>
-                          <p className="font-mono text-[11px] text-zinc-500 truncate mt-0.5">
-                            {msg.wamid}
-                          </p>
-                        </td>
-                        <td className="py-3 px-4 font-mono text-xs tabular-nums text-zinc-600 whitespace-nowrap">
-                          {formatKolkataTimestamp(msg.timestampIso)}
-                        </td>
-                        <td className="py-3 px-5 max-w-xs">
-                          <p className={`text-xs font-medium ${delivery.toneClass}`}>
-                            {delivery.label}
-                          </p>
-                          {msg.failureReason && (
-                            <p className="text-[11px] text-red-700 mt-0.5 leading-snug">
-                              {msg.failureReason} (Retries: {msg.retryCount})
+            {filteredMessages.length === 0 ? (
+              <div className="p-12 text-center space-y-2">
+                <p className="text-sm font-medium text-zinc-900">No WhatsApp messages logged yet</p>
+                <p className="text-xs text-zinc-500 max-w-md mx-auto">
+                  Every real Meta WhatsApp Cloud API template dispatch, delivery status receipt, and incoming reply will be recorded here with its Meta message ID.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-zinc-200 bg-zinc-50 text-xs font-medium text-zinc-500">
+                      <th className="py-3 px-5">Recipient / Sender</th>
+                      <th className="py-3 px-4">Direction &amp; Type</th>
+                      <th className="py-3 px-4">Template / Message ID</th>
+                      <th className="py-3 px-4">Timestamp (IST)</th>
+                      <th className="py-3 px-5">Delivery Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-200 text-sm">
+                    {filteredMessages.map((msg) => {
+                      const delivery = formatDeliveryStatus(msg.deliveryStatus);
+                      return (
+                        <tr key={msg.id} className="hover:bg-zinc-50/70 align-top">
+                          <td className="py-3 px-5 font-mono text-xs tabular-nums text-zinc-900 whitespace-nowrap">
+                            {msg.phoneNumber}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-zinc-700 whitespace-nowrap">
+                            <span className="font-medium capitalize">{msg.direction}</span>
+                            <span className="block text-zinc-500">
+                              {msg.kind.replace(/_/g, ' ')}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 max-w-xs">
+                            <p className="font-mono text-[11px] text-zinc-800 truncate">
+                              {msg.templateName ?? 'Session Message (24h Window)'}
                             </p>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                            <p className="font-mono text-[11px] text-zinc-500 truncate mt-0.5">
+                              {msg.wamid}
+                            </p>
+                          </td>
+                          <td className="py-3 px-4 font-mono text-xs tabular-nums text-zinc-600 whitespace-nowrap">
+                            {formatKolkataTimestamp(msg.timestampIso)}
+                          </td>
+                          <td className="py-3 px-5 max-w-xs">
+                            <p className={`text-xs font-medium ${delivery.toneClass}`}>
+                              {delivery.label}
+                            </p>
+                            {msg.failureReason && (
+                              <p className="text-[11px] text-red-700 mt-0.5 leading-snug">
+                                {msg.failureReason} (Retries: {msg.retryCount})
+                              </p>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       ) : (
@@ -200,49 +208,58 @@ export function MessageLogsView({
                 Meta policy requires explicit documented opt-in before business-initiated missed-call templates. A missed phone call alone is never valid consent.
               </p>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-zinc-200 bg-zinc-50 text-xs font-medium text-zinc-500">
-                    <th className="py-3 px-5">Patient &amp; Number</th>
-                    <th className="py-3 px-4">Consent Status</th>
-                    <th className="py-3 px-4">Evidence Source</th>
-                    <th className="py-3 px-5">Updated (IST)</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-zinc-200 text-sm">
-                  {consentRecords.map((rec) => {
-                    const st = formatConsentStatus(rec.status);
-                    return (
-                      <tr key={rec.id} className="hover:bg-zinc-50/70 align-top">
-                        <td className="py-3 px-5">
-                          <p className="text-xs font-medium text-zinc-950">{rec.patientName}</p>
-                          <p className="font-mono text-xs tabular-nums text-zinc-500 mt-0.5">
-                            {rec.phoneNumber}
-                          </p>
-                        </td>
-                        <td className={`py-3 px-4 text-xs font-medium whitespace-nowrap ${st.toneClass}`}>
-                          {st.label}
-                        </td>
-                        <td className="py-3 px-4 text-xs text-zinc-600">
-                          <p className="capitalize">{rec.source.replace(/_/g, ' ')}</p>
-                          {rec.notes && (
-                            <p className="text-[11px] text-zinc-500 mt-0.5">{rec.notes}</p>
-                          )}
-                        </td>
-                        <td className="py-3 px-5 font-mono text-xs tabular-nums text-zinc-500 whitespace-nowrap">
-                          {rec.optedOutAt
-                            ? formatKolkataTimestamp(rec.optedOutAt)
-                            : rec.documentedAt
-                              ? formatKolkataTimestamp(rec.documentedAt)
-                              : 'Not documented'}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            {consentRecords.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <p className="text-sm font-medium text-zinc-900">No consent records yet</p>
+                <p className="text-xs text-zinc-500 max-w-md mx-auto">
+                  Use the form on the right to document patient WhatsApp opt-in collected at registration or clinic intake.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-zinc-200 bg-zinc-50 text-xs font-medium text-zinc-500">
+                      <th className="py-3 px-5">Patient &amp; Number</th>
+                      <th className="py-3 px-4">Consent Status</th>
+                      <th className="py-3 px-4">Evidence Source</th>
+                      <th className="py-3 px-5">Updated (IST)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-200 text-sm">
+                    {consentRecords.map((rec) => {
+                      const st = formatConsentStatus(rec.status);
+                      return (
+                        <tr key={rec.id} className="hover:bg-zinc-50/70 align-top">
+                          <td className="py-3 px-5">
+                            <p className="text-xs font-medium text-zinc-950">{rec.patientName}</p>
+                            <p className="font-mono text-xs tabular-nums text-zinc-500 mt-0.5">
+                              {rec.phoneNumber}
+                            </p>
+                          </td>
+                          <td className={`py-3 px-4 text-xs font-medium whitespace-nowrap ${st.toneClass}`}>
+                            {st.label}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-zinc-600">
+                            <p className="capitalize">{rec.source.replace(/_/g, ' ')}</p>
+                            {rec.notes && (
+                              <p className="text-[11px] text-zinc-500 mt-0.5">{rec.notes}</p>
+                            )}
+                          </td>
+                          <td className="py-3 px-5 font-mono text-xs tabular-nums text-zinc-500 whitespace-nowrap">
+                            {rec.optedOutAt
+                              ? formatKolkataTimestamp(rec.optedOutAt)
+                              : rec.documentedAt
+                                ? formatKolkataTimestamp(rec.documentedAt)
+                                : 'Not documented'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           {/* Add / Update Consent Form */}

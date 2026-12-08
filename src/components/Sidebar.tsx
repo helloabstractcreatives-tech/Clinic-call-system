@@ -30,7 +30,7 @@ const NAV_ITEMS: Array<{
   { id: 'conversations', label: 'Conversations', icon: MessageSquare },
   { id: 'message-logs', label: 'WhatsApp Message Logs', icon: FileText },
   { id: 'schedule', label: 'Clinic Schedule', icon: CalendarClock },
-  { id: 'devices', label: 'Device Status', icon: Smartphone },
+  { id: 'devices', label: 'MacroDroid & Device', icon: Smartphone },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 

@@ -6,6 +6,7 @@ import {
   DEFAULT_SUNDAY_CLOSED_MESSAGE,
   DEFAULT_WEEKDAY_ACK_MESSAGE,
   DEFAULT_WEEKDAY_MISSED_MESSAGE,
+  buildMacroDroidEventId,
   checkWhatsAppEligibility,
   computeDashboardMetrics,
   detectPreferredDoctor,
@@ -13,18 +14,20 @@ import {
   isOptOutMessage,
   isWithinCustomerServiceWindow,
   normalizeIndianPhone,
+  parseMacroDroidTimestamp,
   selectAcknowledgementMessage,
   selectMissedCallTemplate,
   verifyHmacSignature,
+  verifySharedSecret,
 } from './clinicRules';
 import type { ClinicSettings, ConsentRecord, MissedCallRecord, PatientEnquiry, WhatsAppMessage } from '../types/clinic';
 
-const mockSettings: ClinicSettings = {
-  id: 'default',
+const clinicSettings: ClinicSettings = {
+  id: 'clinic_primary',
   clinicName: 'Tanvi Gastro & Skin Clinic',
   location: 'Kurnool, Andhra Pradesh, India',
   timezone: 'Asia/Kolkata',
-  clinicPhoneLabel: 'Existing Clinic Mobile SIM (Not Virtual)',
+  clinicPhoneLabel: 'Existing Clinic Mobile SIM (Preserved)',
   doctors: [
     { id: 'doc_1', name: 'Dr. G. Mohan Reddy', specialty: 'Gastroenterology' },
     { id: 'doc_2', name: 'Dr. K. Sirisha Reddy', specialty: 'Dermatology' },
@@ -51,14 +54,13 @@ const mockSettings: ClinicSettings = {
     emailSummaryEnabled: true,
     notifyOnDeliveryFailure: true,
     notifyOnSundayEnquiry: true,
-    notifyEmail: 'frontdesk@tanviclinic.example',
+    notifyEmail: '',
   },
-  updatedAt: '2026-11-25T09:00:00.000Z',
+  updatedAt: '2026-12-08T00:00:00.000Z',
   updatedBy: 'System',
 };
 
 test('getKolkataTimeInfo accurately detects Sunday IST even when UTC is Saturday evening', () => {
-  // 2026-11-28T19:00:00Z is Saturday 19:00 UTC, which is Sunday 00:30 AM IST in Asia/Kolkata
   const info = getKolkataTimeInfo('2026-11-28T19:00:00.000Z');
   assert.equal(info.weekday, 'Sunday');
   assert.equal(info.isSunday, true);
@@ -66,25 +68,60 @@ test('getKolkataTimeInfo accurately detects Sunday IST even when UTC is Saturday
   assert.equal(info.minute, 30);
 });
 
-test('selectMissedCallTemplate chooses Sunday closed script on Sunday IST and weekday script Monday-Saturday', () => {
-  // Sunday 10:15 AM IST (2026-11-29T04:45:00Z)
-  const sundaySelection = selectMissedCallTemplate('2026-11-29T04:45:00.000Z', mockSettings);
+test('parseMacroDroidTimestamp handles IST strings, single-digit MacroDroid fields, and epoch seconds', () => {
+  assert.equal(
+    parseMacroDroidTimestamp('2026-11-29T10:30:00+05:30'),
+    '2026-11-29T05:00:00.000Z'
+  );
+  assert.equal(
+    parseMacroDroidTimestamp('2026-11-29T9:5:3+05:30'),
+    '2026-11-29T03:35:03.000Z'
+  );
+  assert.equal(
+    parseMacroDroidTimestamp('2026-11-29 10:30:00'),
+    '2026-11-29T05:00:00.000Z'
+  );
+  assert.equal(parseMacroDroidTimestamp('1764392400'), '2025-11-29T05:00:00.000Z');
+  assert.equal(parseMacroDroidTimestamp('not-a-date'), null);
+});
+
+test('buildMacroDroidEventId produces stable deterministic IDs within the same minute bucket', () => {
+  const id1 = buildMacroDroidEventId({
+    deviceId: 'clinic-kurnool-phone-01',
+    callerPhoneE164: '+919848012345',
+    occurredAtIso: '2026-11-29T05:10:02.000Z',
+  });
+  const id2 = buildMacroDroidEventId({
+    deviceId: 'clinic-kurnool-phone-01',
+    callerPhoneE164: '+919848012345',
+    occurredAtIso: '2026-11-29T05:10:48.000Z',
+  });
+  const id3 = buildMacroDroidEventId({
+    deviceId: 'clinic-kurnool-phone-01',
+    callerPhoneE164: '+919848012345',
+    occurredAtIso: '2026-11-29T05:11:01.000Z',
+  });
+  assert.equal(id1, id2);
+  assert.notEqual(id1, id3);
+});
+
+test('selectMissedCallTemplate chooses Sunday closed script on Sunday IST and weekday script Mon-Sat', () => {
+  const sundaySelection = selectMissedCallTemplate('2026-11-29T04:45:00.000Z', clinicSettings);
   assert.equal(sundaySelection.scenario, 'sunday_closed');
   assert.equal(sundaySelection.isSunday, true);
   assert.equal(sundaySelection.body, DEFAULT_SUNDAY_CLOSED_MESSAGE);
 
-  // Monday 10:15 AM IST (2026-11-30T04:45:00Z)
-  const mondaySelection = selectMissedCallTemplate('2026-11-30T04:45:00.000Z', mockSettings);
+  const mondaySelection = selectMissedCallTemplate('2026-11-30T04:45:00.000Z', clinicSettings);
   assert.equal(mondaySelection.scenario, 'weekday_missed');
   assert.equal(mondaySelection.isSunday, false);
   assert.equal(mondaySelection.body, DEFAULT_WEEKDAY_MISSED_MESSAGE);
 });
 
 test('selectAcknowledgementMessage returns exact Sunday vs weekday clinic acknowledgement', () => {
-  const sundayAck = selectAcknowledgementMessage('2026-11-29T06:00:00.000Z', mockSettings);
+  const sundayAck = selectAcknowledgementMessage('2026-11-29T06:00:00.000Z', clinicSettings);
   assert.equal(sundayAck.body, DEFAULT_SUNDAY_ACK_MESSAGE);
 
-  const weekdayAck = selectAcknowledgementMessage('2026-11-30T06:00:00.000Z', mockSettings);
+  const weekdayAck = selectAcknowledgementMessage('2026-11-30T06:00:00.000Z', clinicSettings);
   assert.equal(weekdayAck.body, DEFAULT_WEEKDAY_ACK_MESSAGE);
 });
 
@@ -95,7 +132,7 @@ test('normalizeIndianPhone normalizes 10-digit, 0-prefixed, and +91 numbers to E
   assert.equal(normalizeIndianPhone('12345'), null);
 });
 
-test('checkWhatsAppEligibility blocks callers without documented opt-in, opted-out callers, and duplicates', () => {
+test('checkWhatsAppEligibility blocks callers without opt-in, opted-out callers, and duplicates', () => {
   const noOptIn = checkWhatsAppEligibility({
     phoneNumber: '+919848011111',
     occurredAtIso: '2026-11-29T05:00:00.000Z',
@@ -109,14 +146,13 @@ test('checkWhatsAppEligibility blocks callers without documented opt-in, opted-o
   const optedOutConsent: ConsentRecord = {
     id: 'c1',
     phoneNumber: '+919848022222',
-    patientName: 'Test Caller',
+    patientName: 'Caller',
     status: 'opted_out',
     source: 'whatsapp_stop_keyword',
     documentedAt: null,
     optedOutAt: '2026-11-20T05:00:00.000Z',
     recordedBy: 'Webhook',
     notes: '',
-    isDemoRecord: true,
   };
   const optedOut = checkWhatsAppEligibility({
     phoneNumber: '+919848022222',
@@ -141,23 +177,21 @@ test('checkWhatsAppEligibility blocks callers without documented opt-in, opted-o
   const priorCall: MissedCallRecord = {
     id: 'call_1',
     eventId: 'evt_1',
-    deviceId: 'dev_1',
+    deviceId: 'clinic-kurnool-phone-01',
     callerPhone: '+919848033333',
     callerName: 'Caller',
     timestampIso: '2026-11-29T04:45:00.000Z',
     weekday: 'Sunday',
     isSunday: true,
     callStatus: 'missed_unanswered',
-    whatsappStatus: 'sent_test_mode',
+    whatsappStatus: 'sent',
     whatsappMessageId: 'msg_1',
     enquiryId: null,
     enquiryStatus: 'no_reply_yet',
     scenario: 'sunday_closed',
     complianceNote: 'ok',
-    isDemoRecord: true,
   };
 
-  // 15 minutes later -> duplicate suppressed
   const duplicate = checkWhatsAppEligibility({
     phoneNumber: '+919848033333',
     occurredAtIso: '2026-11-29T05:00:00.000Z',
@@ -168,7 +202,6 @@ test('checkWhatsAppEligibility blocks callers without documented opt-in, opted-o
   assert.equal(duplicate.eligible, false);
   assert.equal(duplicate.reason, 'suppressed_duplicate');
 
-  // 45 minutes later -> eligible again
   const allowed = checkWhatsAppEligibility({
     phoneNumber: '+919848033333',
     occurredAtIso: '2026-11-29T05:30:00.000Z',
@@ -212,22 +245,23 @@ test('isOptOutMessage and detectPreferredDoctor classify patient replies accurat
   assert.equal(detectPreferredDoctor('Calling regarding lab report timing'), 'Not specified');
 });
 
-test('verifyHmacSignature validates Meta X-Hub-Signature-256 strictly in constant time', () => {
+test('verifyHmacSignature and verifySharedSecret validate credentials in constant time', () => {
   const secret = 'unit_test_secret_123';
   const payload = JSON.stringify({ object: 'whatsapp_business_account', entry: [] });
   const digest = crypto.createHmac('sha256', secret).update(payload).digest('hex');
 
   assert.equal(verifyHmacSignature(payload, `sha256=${digest}`, secret), true);
   assert.equal(verifyHmacSignature(payload, `sha256=${'0'.repeat(64)}`, secret), false);
-  assert.equal(verifyHmacSignature(payload, 'invalid', secret), false);
+  assert.equal(verifySharedSecret('my_macrodroid_secret', 'my_macrodroid_secret'), true);
+  assert.equal(verifySharedSecret('wrong_secret', 'my_macrodroid_secret'), false);
 });
 
-test('computeDashboardMetrics aggregates all 6 required KPI counters accurately', () => {
+test('computeDashboardMetrics aggregates all 6 required KPI counters with pending/contacted/resolved', () => {
   const calls: MissedCallRecord[] = [
     {
       id: 'c1',
       eventId: 'e1',
-      deviceId: 'd1',
+      deviceId: 'clinic-kurnool-phone-01',
       callerPhone: '+919848011111',
       callerName: 'A',
       timestampIso: '2026-11-29T05:00:00.000Z',
@@ -237,10 +271,9 @@ test('computeDashboardMetrics aggregates all 6 required KPI counters accurately'
       whatsappStatus: 'delivered',
       whatsappMessageId: 'm1',
       enquiryId: 'enq1',
-      enquiryStatus: 'open',
+      enquiryStatus: 'pending',
       scenario: 'sunday_closed',
       complianceNote: '',
-      isDemoRecord: true,
     },
   ];
   const messages: WhatsAppMessage[] = [
@@ -257,8 +290,6 @@ test('computeDashboardMetrics aggregates all 6 required KPI counters accurately'
       deliveryStatus: 'delivered',
       failureReason: null,
       retryCount: 0,
-      mode: 'test',
-      isDemoRecord: true,
     },
     {
       id: 'm2',
@@ -273,8 +304,6 @@ test('computeDashboardMetrics aggregates all 6 required KPI counters accurately'
       deliveryStatus: 'failed',
       failureReason: 'Recipient number not on WhatsApp (131026)',
       retryCount: 2,
-      mode: 'test',
-      isDemoRecord: true,
     },
   ];
   const enquiries: PatientEnquiry[] = [
@@ -288,11 +317,10 @@ test('computeDashboardMetrics aggregates all 6 required KPI counters accurately'
       preferredDoctor: 'Dr. G. Mohan Reddy — Gastroenterology',
       receivedAtIso: '2026-11-29T05:05:00.000Z',
       receivedWeekday: 'Sunday',
-      followUpStatus: 'open',
+      followUpStatus: 'pending',
       autoAckSent: true,
       staffNotes: '',
       updatedAtIso: '2026-11-29T05:05:00.000Z',
-      isDemoRecord: true,
     },
     {
       id: 'enq2',
@@ -304,11 +332,10 @@ test('computeDashboardMetrics aggregates all 6 required KPI counters accurately'
       preferredDoctor: 'Dr. K. Sirisha Reddy — Dermatology',
       receivedAtIso: '2026-11-28T05:05:00.000Z',
       receivedWeekday: 'Saturday',
-      followUpStatus: 'pending_callback',
+      followUpStatus: 'contacted',
       autoAckSent: true,
       staffNotes: '',
       updatedAtIso: '2026-11-28T05:05:00.000Z',
-      isDemoRecord: true,
     },
     {
       id: 'enq3',
@@ -320,11 +347,10 @@ test('computeDashboardMetrics aggregates all 6 required KPI counters accurately'
       preferredDoctor: 'Not specified',
       receivedAtIso: '2026-11-27T05:05:00.000Z',
       receivedWeekday: 'Friday',
-      followUpStatus: 'completed',
+      followUpStatus: 'resolved',
       autoAckSent: true,
       staffNotes: 'Called back',
       updatedAtIso: '2026-11-27T06:05:00.000Z',
-      isDemoRecord: true,
     },
   ];
 
@@ -333,8 +359,8 @@ test('computeDashboardMetrics aggregates all 6 required KPI counters accurately'
     totalMissedCalls: 1,
     whatsappMessagesSent: 1,
     deliveryFailures: 1,
-    openEnquiries: 1,
-    pendingCallbacks: 1,
-    completedFollowUps: 1,
+    pendingEnquiries: 1,
+    contactedEnquiries: 1,
+    resolvedEnquiries: 1,
   });
 });

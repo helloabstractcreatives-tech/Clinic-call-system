@@ -9,14 +9,14 @@ import type { CallWhatsAppStatus, MissedCallRecord } from '../types/clinic';
 
 interface MissedCallsViewProps {
   calls: MissedCallRecord[];
-  onOpenTestCall: () => void;
+  onOpenMacroDroidGuide: () => void;
   onSendManualTemplate: (phoneNumber: string, isSunday: boolean) => Promise<void>;
   onRecordConsent: (phoneNumber: string, callerName: string) => Promise<void>;
 }
 
 export function MissedCallsView({
   calls,
-  onOpenTestCall,
+  onOpenMacroDroidGuide,
   onSendManualTemplate,
   onRecordConsent,
 }: MissedCallsViewProps) {
@@ -45,7 +45,7 @@ export function MissedCallsView({
         <div>
           <h2 className="text-xl font-semibold text-zinc-950">Missed Calls Log</h2>
           <p className="text-xs text-zinc-500 mt-1">
-            Tracks unanswered calls submitted by the clinic Android companion app, Asia/Kolkata weekday routing, and WhatsApp opt-in enforcement.
+            Tracks unanswered calls submitted by MacroDroid on the clinic Android phone, Asia/Kolkata weekday routing, and Meta WhatsApp opt-in enforcement.
           </p>
         </div>
         <div className="flex items-center gap-1 p-1 bg-zinc-100 rounded-md self-start sm:self-auto">
@@ -103,13 +103,14 @@ export function MissedCallsView({
             className="px-3 py-2 text-xs border border-zinc-300 rounded-md bg-white focus:border-zinc-900 focus:outline-none"
           >
             <option value="all">All statuses</option>
-            <option value="sent_test_mode">Sent (Test Mode)</option>
+            <option value="sent">Sent</option>
             <option value="delivered">Delivered</option>
             <option value="read">Read</option>
             <option value="failed">Delivery Failed</option>
             <option value="blocked_no_opt_in">Blocked — No Opt-In</option>
             <option value="blocked_opted_out">Blocked — Opted Out</option>
             <option value="suppressed_duplicate">Suppressed — Duplicate</option>
+            <option value="not_configured">Meta API Not Configured</option>
           </select>
         </div>
       </div>
@@ -118,14 +119,25 @@ export function MissedCallsView({
       <div className="border border-zinc-200 rounded-lg bg-white overflow-hidden">
         {filteredCalls.length === 0 ? (
           <div className="p-12 text-center space-y-3">
-            <p className="text-sm text-zinc-600">No missed calls match your current filters.</p>
-            <button
-              type="button"
-              onClick={onOpenTestCall}
-              className="px-4 py-2 text-xs font-medium text-white bg-zinc-900 rounded-md hover:bg-zinc-800 cursor-pointer"
-            >
-              Simulate Test Missed Call
-            </button>
+            <p className="text-sm font-medium text-zinc-900">
+              {calls.length === 0
+                ? 'No missed calls recorded yet'
+                : 'No missed calls match your current filters'}
+            </p>
+            <p className="text-xs text-zinc-500 max-w-md mx-auto">
+              {calls.length === 0
+                ? 'Configure MacroDroid on the clinic Android handset to POST real missed calls to /api/call-events.'
+                : 'Clear your search query or status filter to view all recorded calls.'}
+            </p>
+            {calls.length === 0 && (
+              <button
+                type="button"
+                onClick={onOpenMacroDroidGuide}
+                className="px-4 py-2 text-xs font-medium text-white bg-zinc-900 rounded-md hover:bg-zinc-800 cursor-pointer"
+              >
+                Open MacroDroid Setup Guide
+              </button>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -195,7 +207,7 @@ export function MissedCallsView({
                           >
                             {isBusy ? 'Saving...' : 'Document Opt-In'}
                           </button>
-                        ) : call.whatsappStatus === 'failed' ? (
+                        ) : call.whatsappStatus === 'failed' || call.whatsappStatus === 'not_configured' ? (
                           <button
                             type="button"
                             disabled={isBusy}
@@ -209,12 +221,10 @@ export function MissedCallsView({
                             }}
                             className="px-2.5 py-1.5 text-xs font-medium text-zinc-800 border border-zinc-300 rounded-md hover:bg-zinc-100 disabled:opacity-50 cursor-pointer"
                           >
-                            {isBusy ? 'Retrying...' : 'Retry Template'}
+                            {isBusy ? 'Sending...' : 'Retry Template'}
                           </button>
                         ) : (
-                          <span className="text-xs text-zinc-400">
-                            {call.isDemoRecord ? 'Demo' : 'Recorded'}
-                          </span>
+                          <span className="text-xs text-zinc-400">Logged</span>
                         )}
                       </td>
                     </tr>
